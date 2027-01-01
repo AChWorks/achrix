@@ -29,6 +29,8 @@ struct Publication {
     settings_pending: bool,
     renderer_pending: bool,
     origin_pending: bool,
+    active_builtin: bool,
+    proposed_builtin: bool,
     active_theme_name: Option<String>,
     proposed_theme_name: String,
 }
@@ -86,6 +88,8 @@ pub(super) async fn projection(
                 settings_pending: r.settings_pending,
                 renderer_pending: r.renderer_pending,
                 origin_pending: r.origin_pending,
+                active_builtin: r.active_generation.is_some() && r.active_theme.is_none(),
+                proposed_builtin: r.intended_theme.is_none(),
                 active_theme_name: r.active_generation.as_ref().map(|_| r.previous_theme_name),
                 proposed_theme_name: r.proposed_theme_name,
             }

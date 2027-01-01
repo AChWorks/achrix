@@ -70,6 +70,8 @@ export function BlockTools({editor,openPicker,t}:Props){
       {tableTool('block_add_row',addRowAfter)}
       {tableTool('block_add_column',addColumnAfter)}
       {tableTool('block_toggle_header',toggleHeaderRow)}
+    </div>}
+    {mode===null&&isInTable(editor.state)&&<div className="editorial-table-delete flex w-full flex-wrap gap-2 border-t border-slate-200 pt-2">
       {tableTool('block_delete_row',deleteRow)}
       {tableTool('block_delete_column',deleteColumn)}
       {tableTool('block_delete_table',deleteTable)}

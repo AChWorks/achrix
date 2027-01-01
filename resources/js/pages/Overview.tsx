@@ -10,7 +10,7 @@ import {Updated,PageActions,ContentStatuses, Empty, Section, Status, primary, se
 type Count = {kind:Kind;total:number;active:number}
 type Row = {id:string;kind:Kind;title:string;route:string;modified_at:string;head_revision:string;active_revision:string|null;intended_revision:string|null}
 type Pending = {content_id:string;kind:Kind;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
-type Publication = {status:'confirmed'|'unpublished'|'unknown'|'recovery'|'not_configured';pending_count:number;pending:Pending[];theme_pending:boolean;settings_pending:boolean;renderer_pending:boolean;origin_pending:boolean;active_theme_name:string|null;proposed_theme_name:string}
+type Publication = {status:'confirmed'|'unpublished'|'unknown'|'recovery'|'not_configured';pending_count:number;pending:Pending[];theme_pending:boolean;settings_pending:boolean;renderer_pending:boolean;origin_pending:boolean;active_builtin:boolean;proposed_builtin:boolean;active_theme_name:string|null;proposed_theme_name:string}
 export type OverviewView = {content?:{counts:Count[];recent:Row[]}|null;publication?:Publication|null}
 
 function href(ctx:Workspace,view:string,extra:Record<string,string>={}) {
@@ -29,7 +29,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
   const recovery=pub?.status==='recovery'||pub?.status==='unknown'
   const recorded=pub?.status!=='confirmed'&&pub?.status!=='unpublished'
   const statusTone:Tone=pub?.status==='confirmed'?'success':pub?.status==='unpublished'?'neutral':'warning'
-  const dependencies=pub?([['theme',pub.theme_pending],['settings',pub.settings_pending],['renderer',pub.renderer_pending],['origin',pub.origin_pending]] as const).filter(([,pending])=>pending):[]
+  const dependencies=pub?([['theme',pub.theme_pending],['settings',pub.settings_pending],['renderer',pub.status!=='unpublished'&&pub.renderer_pending],['origin',pub.status!=='unpublished'&&pub.origin_pending]] as const).filter(([,pending])=>pending):[]
   return <div className="space-y-5">
     <PageActions>
       {ctx.can_edit&&<div className="flex flex-wrap gap-2"><Link className={primary} href={href(ctx,'posts',{new:'1'})}><Plus size={17} aria-hidden="true"/>{t('overview_new_post')}</Link><Link className={secondary} href={href(ctx,'pages',{new:'1'})}><Plus size={17} aria-hidden="true"/>{t('overview_new_page')}</Link></div>}
@@ -54,8 +54,8 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
       </>}
       {pub&&<section className="admin-card admin-card-pad admin-metric">
         <h2><Clock size={19} aria-hidden="true"/>{t('pending_changes')}</h2>
-        <p className="admin-metric-value">{n(pub.pending_count)}</p>
-        <p className="admin-muted">{t('overview_pending_help')}</p>
+        <p className="admin-metric-value">{!pub.pending_count&&dependencies.length?t('overview_pending_update'):n(pub.pending_count)}</p>
+        <p className="admin-muted">{t(!pub.pending_count&&dependencies.length?'overview_dependency_changes':'overview_pending_help')}</p>
       </section>}
     </div>}
     <div className={value.publication!==undefined&&value.content?'admin-overview-grid':'space-y-5'}>
@@ -92,8 +92,8 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
               </li>
               <li className="flex items-center gap-3"><Activity size={19} aria-hidden="true"/><div><strong>{t('operations_management')}</strong><p className="admin-muted text-xs">{t('operations_responding')}</p></div></li>
               <li className="flex items-center gap-3"><Palette size={19} aria-hidden="true"/><div className="min-w-0 flex-1"><strong>{t(pub.status==='confirmed'?'overview_active_theme':'overview_recorded_theme')}</strong>
-                <p className="admin-muted text-xs"><bdi>{pub.active_theme_name||t('not_published')}</bdi></p>
-                {pub.theme_pending&&<p>{t('overview_selected_theme')} <bdi>{pub.proposed_theme_name}</bdi></p>}
+                <p className="admin-muted text-xs"><bdi>{pub.active_builtin?t('theme_builtin'):pub.active_theme_name||t('not_published')}</bdi></p>
+                {pub.theme_pending&&<p>{t('overview_selected_theme')} <bdi>{pub.proposed_builtin?t('theme_builtin'):pub.proposed_theme_name}</bdi></p>}
               </div>{ctx.can_theme&&<Link className="admin-text-link" href={href(ctx,'themes')}>{t('manage')}</Link>}</li>
             </ul>}
             {ctx.can_publish&&<Link href={href(ctx,'operations')} className="admin-text-link inline-flex items-center text-sm">{t('details')}<ChevronRight size={16} className="rtl:rotate-180" aria-hidden="true"/></Link>}
@@ -108,7 +108,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
                   <Icon aria-hidden="true" size={17}/><Link className="min-w-0 flex-1 font-semibold" href={href(ctx,'publication')}><bdi>{item.title||item.active_route||t('withdraw_pending')}</bdi></Link>
                   <Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status>
                 </li>
-              })}</ul>:<p className="admin-muted text-sm">{t('overview_no_pending')}</p>}
+              })}</ul>:dependencies.length?null:<p className="admin-muted text-sm">{t('overview_no_pending')}</p>}
               {dependencies.length>0&&<div className="space-y-2"><h3 className="text-sm font-semibold">{t('overview_dependency_changes')}</h3>{dependencies.map(([name])=><div key={name}><Status tone="warning">{t('overview_dependency_'+name)}</Status></div>)}</div>}
             </>}
             <Link className="admin-text-link inline-flex items-center text-sm" href={href(ctx,'publication')}>{t('overview_review_pending')}<ChevronRight size={16} className="rtl:rotate-180" aria-hidden="true"/></Link>

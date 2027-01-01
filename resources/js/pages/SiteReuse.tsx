@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {formattedDate} from '../components/content-state'
 import {Link} from '@inertiajs/react'
 import {lazy,Suspense,useState} from 'react'
 import {ReviewDialog,inputClass,primary,secondary} from '../components/admin'
@@ -240,7 +241,7 @@ export default function SiteReuse(p:Props){
             {!themes.items.length?<p className="admin-muted">{t('reuse_no_themes')}</p>:<label>{t('theme_name')}<select className={inputClass} value={theme}
               onChange={e=>void load(source,false,e.target.value)}>
                 <option value="" disabled>{t('reuse_choose_theme')}</option>
-                {themes.items.map(row=><option key={row.theme_id} value={row.theme_id}>{row.name} · {row.theme_id}</option>)}
+                {themes.items.map((row,i)=><option key={row.theme_id} title={row.theme_id} value={row.theme_id}>{i+1} · {'\u2068'+row.name+'\u2069'}</option>)}
               </select></label>}
             {themes.next&&<button className={secondary} onClick={()=>void load(source,false,'',themes.next!)}>{t('tax_more')}</button>}
           </>}
@@ -248,8 +249,9 @@ export default function SiteReuse(p:Props){
             <label>{t('saved_revision')}<select className={inputClass} value={comparison||proposal?revision:'-'} onChange={e=>void review(source,e.target.value)}>
               <option disabled value="-">{t('select_revision')}</option>
               {settings&&<option value="">{t('settings_builtin')}</option>}
-              {history.items.map(item=><option key={item.id} value={item.id}>{item.created_at} · {item.id}</option>)}
+              {history.items.map((item,i)=><option key={item.id} title={item.id} value={item.id}>{i+1} · {formattedDate(item.created_at,p.locale)}</option>)}
             </select></label>
+            {(comparison||proposal)&&revision&&<details className="text-sm admin-muted break-all"><summary>{t('details')}</summary>{!settings&&<p dir="ltr">{theme}</p>}<p dir="ltr">{revision}</p></details>}
             {history.next&&<button className={secondary} onClick={()=>void load(source,settings,theme,history.next!)}>{t('tax_more')}</button>}
           </>}
           {comparison&&<>

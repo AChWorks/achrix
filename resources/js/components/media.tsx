@@ -53,7 +53,7 @@ export function MediaPreview({ctx,item,t}:{ctx:Workspace;item:MediaItem;t:Transl
   </div>
 }
 export function MediaStatus({item,t}:{item:MediaItem;t:Translate}){
-  if(item.optimizing)return <Status>{t('media_optimizing')}</Status>
+  if(item.optimizing)return imageRepresentation(item)?<Status tone="success">{t('daily_ready_optimizing')}</Status>:<Status>{t('media_pending')}</Status>
   if(item.optimization_failed)return <Status tone="warning">{t('media_optimization_failed')}</Status>
   if(item.processing_error==='media_svg_unavailable'||item.processing_error==='media_animation_unavailable')return <Status tone="warning">{t(item.processing_error)}</Status>
   return imageRepresentation(item)?<Status tone="success">{t('media_prepared')}</Status>:

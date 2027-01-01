@@ -75,14 +75,19 @@ module.exports=async({target,source,site_id,client,request:send,page,connect,mcp
     await require('./site_creation.cjs').revokeWhileWaiting(()=>request(apply,disable,revoked),revoked)
     const lock=require('node:path').dirname(process.env.ACHRIX_TOPOLOGY_FILE)+'/.achrix-site-'+target+'.lock'
     assert.ok(fs.existsSync(lock))
-    const holder=require('node:child_process').spawn('flock',['-s',lock,'sh','-c','echo ready && cat'])
-    const once=require('node:events').once
-    const done=once(holder,'exit')
-    try{
-      await once(holder.stdout,'data')
+    async function withReader(verify){
+      const holder=require('node:child_process').spawn('flock',['-s',lock,'sh','-c','echo ready && cat'])
+      const once=require('node:events').once
+      const done=once(holder,'exit')
+      try{
+        await once(holder.stdout,'data')
+        await verify()
+      }finally{holder.stdin.end();await done}
+    }
+    await withReader(async()=>{
       assert.equal((await request(apply,disable,token)).status,503)
       await http('public_settings_view',{site_id:source,input:{}})
-    }finally{holder.stdin.end();await done}
+    })
     assert.deepEqual(await state(),address)
     assert.ok(!stopped())
     let home
@@ -153,6 +158,7 @@ module.exports=async({target,source,site_id,client,request:send,page,connect,mcp
     assert.equal(reply.request().postDataJSON().draft_json,originalRequest)
     assert.equal((await reply.json()).replayed,true)
     await button(row,'Disable site').waitFor()
+    await withReader(async()=>assert.equal((await request(apply,disable,token)).status,409))
     assert.equal((await request(apply,disable,token)).status,409)
     assert.equal((await fetch(management)).status,200)
     assert.deepEqual(await state(),address)

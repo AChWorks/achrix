@@ -2203,7 +2203,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     let preview = app.get(&preview_url).with_cookies_from(&a).await;
     preview
         .assert_ok()
-        .assert_see("Private saved-revision preview")
+        .assert_see("پیش‌نمایش خصوصی محتوای ذخیره‌شده")
         .assert_see("متن فارسی");
     assert!(preview.header("x-robots-tag").unwrap().contains("noindex"));
     assert!(preview.text().contains("<p>") && !preview.text().contains("&lt;p&gt;"));

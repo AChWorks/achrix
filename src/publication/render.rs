@@ -960,8 +960,19 @@ fn render_item(
             escape(entry.published_at.get(..10).unwrap_or(&entry.published_at))
         )
     } else {
+        let fa = revision
+            .language
+            .split('-')
+            .next()
+            .is_some_and(|v| v.eq_ignore_ascii_case("fa"));
         format!(
-            "<p><strong>Private saved-revision preview</strong> · {}</p>",
+            "<p><strong>{}</strong></p><details><summary>{}</summary><p dir=\"ltr\">{}</p></details>",
+            if fa {
+                "پیش‌نمایش خصوصی محتوای ذخیره‌شده؛ ظاهر سایت ممکن است متفاوت باشد."
+            } else {
+                "Private saved-revision preview · The published design may differ."
+            },
+            if fa { "نسخه" } else { "Revision" },
             escape(&revision.revision_id)
         )
     };

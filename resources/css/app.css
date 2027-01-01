@@ -357,3 +357,13 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .tax-row > label > span { min-width: 0; }
 .tax-options { max-height: 18rem; overflow-y: auto; overscroll-behavior: contain; }
 .tax-options .admin-filter { padding: .5rem 0; position: sticky; inset-block-start: 0; background-color: white; z-index: 1; }
+
+.editorial-table-delete .editorial-tool { color: #9f1239; }
+.editorial-table-delete .editorial-tool:is(:hover,:focus-visible) { background: #fff1f2; }
+@media (max-width: 640px), (pointer: coarse) {
+  .admin-shell main :is(input[type=checkbox],input[type=radio]) { min-width: 24px; min-height: 24px; vertical-align: middle; }
+  .admin-shell main .admin-row-link { display: inline-block; max-width: 100%; padding-block: 9px; vertical-align: middle; overflow-wrap:anywhere; }
+  .admin-shell main :is(.editorial-tool, .admin-button) { min-height: 40px; min-width: 40px; }
+  .admin-shell main summary { padding-block: 7px; }
+  .admin-shell main .admin-text-link { padding-block: 6px; }
+}

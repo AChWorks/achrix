@@ -80,7 +80,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const [themeId,setThemeId]=useState(()=>restored?.themeId??(copying?crypto.randomUUID():initial.revision?.theme_id??''))
   const [selected,setSelected]=useState(restored?restored.selected:copying?null:initial.revision?.id||null),[head,setHead]=useState(restored?restored.head:copying?null:initial.head_revision)
   const [editorEpoch,setEditorEpoch]=useState(0)
-  const [editing,setEditing]=useState(restored?.editing??(copying||!!initial.revision)),[workspaceOpen,setWorkspaceOpen]=useState(restored?.workspaceOpen??(copying||!!initial.revision||query.get('theme')==='builtin')),[tab,setTab]=useState<Tab>(restored?.tab||'body.html')
+  const [editing,setEditing]=useState(restored?.editing??(copying||!!initial.revision)),[workspaceOpen,setWorkspaceOpen]=useState(restored?.workspaceOpen??(copying||!!initial.revision||query.get('theme')==='builtin')),[tab,setTab]=useState<Tab>(restored?.tab||'settings')
   const [template,setTemplate]=useState<Template>(restored?.template||{group:'layouts',key:'home'})
   const [sample,setSample]=useState<Layout>(restored?.sample||'home')
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(restored?.message||''),[diagnostic,setDiagnostic]=useState(restored?.diagnostic||'')
@@ -394,6 +394,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {pending?<button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button>:editing&&<button className={primary} disabled={readonly||!themeId||!draft.name.trim()||!!conflict} onClick={save}><Save size={16} aria-hidden="true"/>{t(selected&&selected!==head?'restore_revision':'save_draft')}</button>}
+            {(!editing||selected)&&<button type="button" className={secondary} onClick={()=>document.getElementById('theme-preview-panel')?.focus()}><Eye size={16} aria-hidden="true"/>{t('daily_jump_preview')}</button>}
             {copyAction}{importAction}
             {(!editing||selected)&&<a className={secondary} href={action(ctx,'theme-export',{revision:selected})}><Download size={16} aria-hidden="true"/>{t('theme_export')}</a>}
             <button type="button" className={secondary} disabled={busy} onClick={()=>void refresh()}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button>
@@ -413,7 +414,8 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           </div>
           <div className="space-y-2">
             <h3 className="font-semibold">{t('theme_files')}</h3>
-            <nav className="flex flex-wrap gap-1.5" aria-label={t('theme_files')}>{[...slots,'templates','assets','settings'].map(file=><button key={file} type="button" title={file} aria-pressed={tab===file} className={secondary+' admin-theme-tab'} onClick={()=>setTab(file as Tab)}>{file==='templates'?t('theme_templates'):file==='assets'?t('theme_assets'):file==='settings'?t('settings'):<bdi dir="ltr">{file==='site.css'?'CSS':file==='site.js'?'JS':file[0].toUpperCase()+file.slice(1,-5)}</bdi>}</button>)}</nav>
+            <p className="admin-muted text-sm">{t('daily_theme_guide')}</p>
+            <nav className="flex flex-wrap gap-1.5" aria-label={t('theme_files')}>{['settings','templates','assets',...slots].map(file=><button key={file} type="button" title={file} aria-pressed={tab===file} className={secondary+' admin-theme-tab'} onClick={()=>setTab(file as Tab)}>{file==='templates'?t('theme_templates'):file==='assets'?t('theme_assets'):file==='settings'?t('settings'):<bdi dir="ltr">{file==='site.css'?'CSS':file==='site.js'?'JS':file[0].toUpperCase()+file.slice(1,-5)}</bdi>}</button>)}</nav>
           </div>
           {tab==='templates'&&<TemplateSelector t={t} file={template} select={setTemplate} sources={draft.sources} compare={compare?.source.sources} readonly={readonly} change={editTemplate}/>}
           {tab==='assets'?<div className="space-y-3">
@@ -437,7 +439,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{tab==='templates'||slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={file} left={readSource(draft)??''} right={readSource(compare.source)??''} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?compare.settings_json+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>{if(template.group==='parts'&&!Object.hasOwn(draft.sources.parts,template.key))setTemplate({group:'layouts',key:'home'});setCompare(null)}}>{t('close')}</button></div>}
         </section>
         {hasSidebar&&<aside className="min-w-0 space-y-4">
-          {(!editing||selected)&&<section className={panel}>
+          {(!editing||selected)&&<section id="theme-preview-panel" tabIndex={-1} className={panel}>
             <div className="flex items-center gap-2"><Eye size={18} aria-hidden="true"/><h2 className="font-semibold">{t('theme_preview')}</h2></div>
             <p className="admin-muted text-sm">{t('theme_preview_help')}</p>
             {!view.preview_address?<div className="admin-notice admin-notice-warning">{t('theme_isolated_profile_required')}</div>:<details className="admin-muted text-xs"><summary>{t('details')}</summary><bdi dir="ltr" className="break-all">{view.preview_address}</bdi></details>}

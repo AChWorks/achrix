@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+import {MenuChecks,type MenuCheck} from '../components/menu-checks'
+import {displayRoute} from '../components/content-state'
 import {useDraftRecovery} from './draft-recovery'
 import {useContentBulk} from '../components/content-bulk'
 import {SeoDetails,type Seo} from '../components/seo-details'
@@ -41,7 +43,7 @@ export type PublicSettingsValue=RoutingSettings&Record<IdentitySlot,IdentityImag
 type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;created_at:string}
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 export type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
-export type Review={theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';confirmed_public_address:string|null;public_address:string;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>;focused_content:Pending|null}
+export type Review={menu_checks:MenuCheck[];theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';confirmed_public_address:string|null;public_address:string;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>;focused_content:Pending|null}
 export type EditorialProps={page_templates?:Record<string,string>;theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:string;locale:string}
 type T=Translate
@@ -645,8 +647,8 @@ export function SettingsChanges({before,after,t,ctx}:{before:PublicSettingsValue
   </div>
 }
 type SettingsSave={revision_id:string;expected_head:string|null;settings:PublicSettingsValue}
-type SettingsProps=RequestProps&{sessions?:ReactNode}
-function PublicSettings({p,t,sessions}:SettingsProps){
+type SettingsProps=RequestProps&{sessions?:ReactNode;connections?:ReactNode}
+function PublicSettings({p,t,sessions,connections}:SettingsProps){
   const ctx=p.editorial_context!,alive=useAlive(),initial=p.public_settings!
   const memory=useHistoryWorkspace<{draft:PublicSettingsValue;pending:SettingsSave|null;group:string;view:PublicSettingsView;upload:PickerUpload|null;unsent:UploadDraft|null;target:IdentitySlot}>(
     JSON.stringify(['achrix.settings',ctx.site,ctx.actor_key,new URL(usePage().url,window.location.origin).searchParams.get('revision')]))
@@ -656,7 +658,8 @@ function PublicSettings({p,t,sessions}:SettingsProps){
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [picker,setPicker]=useState(!!unsent)
   const showDiscovery=new URL(usePage().url,window.location.origin).searchParams.get('group')==='discovery'
-  const [group,setGroup]=useState(restored?.group||(showDiscovery?'discovery':'general'))
+  const groups=['general','navigation','discovery','images',...(sessions?['sessions']:[]),...(connections?['connections']:[])]
+  const [group,setGroup]=useState(restored&&groups.includes(restored.group)?restored.group:(showDiscovery?'discovery':'general'))
   const [view,setView]=useState(restored?.view.selected_revision===initial.selected_revision?initial:restored?.view||initial),[draft,setDraft]=useState(restored?.draft||initial.settings),[pending,setPending]=useState<SettingsSave|null>(restored?.pending||null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[conflict,setConflict]=useState<PublicSettingsView|null>(restored&&!restored.pending&&restored.view.head_revision!==initial.head_revision?initial:null)
   const dirty=JSON.stringify(draft)!==JSON.stringify(view.settings)
   const historical=view.selected_revision!==view.head_revision
@@ -714,18 +717,19 @@ function PublicSettings({p,t,sessions}:SettingsProps){
   const recorded=view.selected_revision===view.active_revision
   return <div className="admin-card admin-settings">
     <div role="group" aria-label={t('settings')} className="admin-card-head admin-settings-groups">
-      {['general','navigation','discovery','images',...(sessions?['sessions']:[])].map(name=>
+      {groups.map(name=>
         <button key={name} type="button" className="admin-button" aria-pressed={name===group}
           onClick={()=>setGroup(name)}>{t('settings_'+name)}</button>)}
     </div>
-    <div hidden={group!=='sessions'}>
+    <div hidden={group!=='sessions'&&group!=='connections'}>
       {(dirty||pending||conflict)&&<p className="admin-notice admin-notice-warning mx-4 mt-4">
         {t('public_settings')} · {t(pending?(busy?'saving':'public_settings_uncertain'):conflict?'compare_current':'unsaved')}
       </p>}
-      {sessions}
+      <div hidden={group!=='sessions'}>{sessions}</div>
+      <div hidden={group!=='connections'}>{connections}</div>
     </div>
     <div hidden={group!=='images'}><ImageSettings active={group==='images'} ctx={ctx} t={t}/></div>
-    <section hidden={group==='sessions'||group==='images'} className="admin-card-pad space-y-4">
+    <section hidden={group==='sessions'||group==='images'||group==='connections'} className="admin-card-pad space-y-4">
       <div className="admin-editor-actions">
         <h2 className="text-lg font-semibold">{t('public_settings')}</h2>
         <div className="flex flex-wrap gap-2">
@@ -786,8 +790,10 @@ function PublicSettings({p,t,sessions}:SettingsProps){
             <RoutingFields draft={draft} setField={(key,value)=>setDraft(old=>({...old,[key]:value}))} t={t}/>
           </fieldset>
         </fieldset>
+        {!pending&&!conflict&&<p className="admin-muted text-sm" role="status">{t(dirty?'daily_save':!selected?'daily_select':!recorded?'daily_review':'daily_live')}</p>}
         <div className="admin-actions">
           {!historical&&<button className={primary} disabled={!editable||!dirty}><Check size={16} aria-hidden="true"/>{t('save_public_settings')}</button>}
+          <button type="button" className={secondary} disabled={blocked||dirty||!!conflict||selected} onClick={()=>void select(view.selected_revision)}>{t('select_revision')}</button>
           <Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link>
         </div>
       </form>
@@ -800,7 +806,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
       {conflict&&<div className="admin-notice admin-notice-warning space-y-2"><h3 className="font-medium">{t('compare_current')}</h3><SettingsChanges ctx={ctx} before={draft} after={conflict.settings} t={t}/><div className="flex flex-wrap gap-2"><button className={secondary} onClick={()=>{if(window.confirm(t('use_current_confirm'))){setView(conflict);setDraft(conflict.settings);setConflict(null)}}}>{t('use_current')}</button><button className={secondary} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setView(conflict);setConflict(null)}}}>{t('reconcile_manually')}</button></div></div>}
       <Feedback message={message} t={t}/>
       <div hidden={group!=='discovery'} className="space-y-2"><h3 className="font-semibold">{t('robots_saved_scope')}</h3><RobotsSummary value={view.draft_robots} t={t}/><details><summary>{t('robots_active_scope')}</summary><RobotsSummary value={view.active_robots} t={t}/></details></div>
-      <div className="flex flex-wrap gap-2"><button className={secondary} disabled={blocked||dirty||!!conflict||selected} onClick={()=>void select(view.selected_revision)}>{t('select_revision')}</button><button className={secondary} disabled={blocked||dirty||!!conflict||view.intended_revision===null} onClick={()=>void select(null)}>{t('settings_select_builtin')}</button></div>
+      <div className="flex flex-wrap gap-2"><button className={secondary} disabled={blocked||dirty||!!conflict||view.intended_revision===null} onClick={()=>void select(null)}>{t('settings_select_builtin')}</button></div>
       <details className="text-sm">
         <summary className="cursor-pointer font-semibold">{t('details')}</summary>
         <dl className="mt-2 grid gap-2 rounded-lg bg-slate-50 p-3">
@@ -829,7 +835,17 @@ function Publication({p,t}:RequestProps){
   const dependencyChanges=review.theme_pending||review.settings_pending||review.renderer_pending||review.origin_pending
   const single=review.pending_count===1&&review.pending.items.length===1&&!review.pending.next&&!afterCursor&&!dependencyChanges&&!review.prepared_operation&&review.pending.items[0].intended_revision!==null&&(!focus||focusMatches&&review.pending.items[0].content_id===focus)?review.pending.items[0]:null
   const applyLabel=single?(single.active_revision?'editor_update_now':'editor_publish_now'):'editor_publish_all'
-  const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):t('editor_confirm_all',{count:review.pending_count})
+  const first=review.generation_status==='unpublished'
+  const scope=[
+    review.pending_count>0&&t('daily_content_count',{count:review.pending_count}),
+    review.settings_pending&&t('public_settings'),
+    review.theme_pending&&t('overview_dependency_theme'),
+    first&&t('daily_first'),
+    !first&&review.renderer_pending&&t('overview_dependency_renderer'),
+    !first&&review.origin_pending&&t('overview_dependency_origin'),
+    !!review.prepared_operation&&t('overview_publication_recovery')
+  ].filter(Boolean).join(' · ')
+  const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):review.pending_count?t('editor_confirm_all',{count:review.pending_count}):t('daily_confirm_site')
   if(!fresh)return <section className={panel+' space-y-3'}>
     <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
     <Feedback message={message} t={t}/>
@@ -846,12 +862,14 @@ function Publication({p,t}:RequestProps){
         {!review.serving_configured&&<p role="alert" className="text-sm">{t('serving_not_configured')}</p>}
         {review.generation_status==='unknown'&&<p role="alert" className="text-sm">{t('publication_uncertain')}</p>}
         {review.prepared_operation&&<div className="admin-notice admin-notice-warning"><p>{t('overview_publication_recovery')}</p><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs"><bdi>{review.prepared_operation}</bdi></p></details></div>}
-        {review.pending.items.length===0?<Empty>{t('overview_no_pending')}</Empty>:<div className="divide-y divide-slate-200">
+        {scope&&<p className="font-medium">{scope}</p>}
+        {review.settings_pending&&review.proposed_settings?.navigation&&<MenuChecks checks={review.menu_checks} menus={review.proposed_settings.navigation} t={t}/>}
+        {review.pending.items.length===0?(!scope&&<Empty>{t('overview_no_pending')}</Empty>):<div className="divide-y divide-slate-200">
           {review.pending.items.map(item=><div key={item.content_id} className="space-y-2 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-medium" dir="auto">{item.title||item.active_route||t('withdraw_pending')}</p><Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status></div>
             <div className="grid gap-2 sm:grid-cols-2">
-              <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_current_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.active_route?(review.confirmed_public_address?new URL(review.confirmed_public_address).origin+item.active_route:item.active_route):'—'}</p></div>
-              <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_proposed_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.proposed_route?publicUrl(review.public_address,item.proposed_route):'—'}</p></div>
+              <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_current_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.active_route?displayRoute(review.confirmed_public_address?new URL(review.confirmed_public_address).origin+item.active_route:item.active_route):'—'}</p></div>
+              <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_proposed_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.proposed_route?displayRoute(publicUrl(review.public_address,item.proposed_route)):'—'}</p></div>
             </div>
             {ctx.can_read&&item.intended_revision&&<a target="_blank" rel="noopener" className="admin-text-link text-sm" href={action(ctx,'content-preview',{content:item.content_id,revision:item.intended_revision})}>{t('preview_saved')}</a>}
             <details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{item.active_revision||'—'}</bdi> → <bdi>{item.intended_revision||'—'}</bdi></p></details>
@@ -862,8 +880,12 @@ function Publication({p,t}:RequestProps){
     </section>
     {dependencyChanges&&<section className="admin-card admin-dependencies">
       <h2 className="admin-card-head">{t('settings_publication_changes')}</h2>
-      <div className="admin-card-pad space-y-3">{review.settings_pending&&<><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p></details><SettingsChanges ctx={ctx} before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.previous_theme_name} → {review.proposed_theme_name}</p><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p></details><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id??'builtin',revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></div>
+      <div className="admin-card-pad space-y-3">{review.settings_pending&&<><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p></details><SettingsChanges ctx={ctx} before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.active_theme?review.previous_theme_name:t('theme_builtin')} → {review.intended_theme?review.proposed_theme_name:t('theme_builtin')}</p><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p></details><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id??'builtin',revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{!first&&review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{!first&&review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></div>
     </section>}
+    {ctx.can_taxonomy_publish&&<div className="admin-card admin-card-pad space-y-2 text-sm">
+      <p>{t('daily_tax_separate')}</p>
+      <div className="admin-actions">{['categories','tags'].map(view=><Link key={view} className={secondary} href={address(ctx,{view})}>{t(view)}</Link>)}</div>
+    </div>}
     <Diagnostics key={review.active_generation} ctx={ctx} generation={review.generation_status==='confirmed'?review.active_generation:null} t={t}/>
     </div>
     <section className="admin-card admin-publication-status">
@@ -871,9 +893,9 @@ function Publication({p,t}:RequestProps){
       <div className="admin-card-pad space-y-4">
         <dl className="admin-facts">
           <div><dt>{t('current_site')}</dt><dd className="break-all" dir="ltr">{review.public_address}</dd></div>
-          <div><dt>{t('pending_changes')}</dt><dd>{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div>
+          <div><dt>{t('pending_changes')}</dt><dd>{scope||t('overview_no_pending')}</dd></div>
           <div><dt>{t('overview_recorded_generation')}</dt><dd><Status tone={review.generation_status==='confirmed'?'success':review.generation_status==='unpublished'?'neutral':'warning'}>{t('overview_publication_'+review.generation_status)}</Status></dd></div>
-          <div><dt>{t('overview_dependency_theme')}</dt><dd className="break-words"><bdi>{review.proposed_theme_name}</bdi> {review.theme_pending&&<Status tone="warning">{t('overview_pending_update')}</Status>}</dd></div>
+          <div><dt>{t('overview_dependency_theme')}</dt><dd className="break-words"><bdi>{review.intended_theme?review.proposed_theme_name:t('theme_builtin')}</bdi> {review.theme_pending&&<Status tone="warning">{t('overview_pending_update')}</Status>}</dd></div>
         </dl>
         {review.generation_status==='unpublished'&&<p className="admin-notice admin-notice-info">{t('first_publication_help')}</p>}
         {review.generation_status==='confirmed'&&review.confirmed_public_address&&<a href={review.confirmed_public_address} className="admin-text-link" target="_blank" rel="noopener noreferrer">{t('nav_view_site')}</a>}
@@ -890,6 +912,7 @@ function Publication({p,t}:RequestProps){
     </section>
     {confirming===review&&!busy&&!pending&&<ReviewDialog title={t(applyLabel)} close={()=>setConfirming(null)}>
       <p>{applyConfirmation}</p>
+      {!single&&<p className="font-medium">{scope}</p>}
       <p dir="ltr" className="admin-muted break-all">{review.public_address}</p>
       <div className="admin-actions justify-end">
         <button type="button" autoFocus className={secondary} onClick={()=>setConfirming(null)}>{t('editor_cancel')}</button>
@@ -902,8 +925,8 @@ function Publication({p,t}:RequestProps){
   </div>
 
 }
-export default function Editorial({p,t,sessions}:SettingsProps){
-  if(p.screen==='settings'&&p.public_settings)return <CurrentHistoryView t={t}><PublicSettings p={p} t={t} sessions={sessions}/></CurrentHistoryView>
+export default function Editorial({p,t,sessions,connections}:SettingsProps){
+  if(p.screen==='settings'&&p.public_settings)return <CurrentHistoryView t={t}><PublicSettings p={p} t={t} sessions={sessions} connections={connections}/></CurrentHistoryView>
   if(p.screen==='media')return <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Media p={p} t={t}/></Suspense>
   if(p.screen==='publication'&&p.publication_review)return <Publication p={p} t={t}/>
   return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<CurrentHistoryView t={t}><ContentList p={p} t={t}/></CurrentHistoryView>

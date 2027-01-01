@@ -70,6 +70,10 @@ async function test(browser,network){
   await login()
   await button('Sign out').waitFor()
   await page.goto(base+'?view=settings')
+  if(!network){
+    assert.equal(await button('Enable for this site').count(),0)
+    await button('API and MCP').click()
+  }
   await button(network?'Enable for the network':'Enable for this site').click()
   await page.locator('[name=client_id]').fill(client_id)
   await page.locator('[name=callbacks]').fill(callback)

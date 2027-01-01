@@ -95,7 +95,7 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     await dialog.getByRole('combobox',{name:'Theme name',exact:true}).selectOption(theme_id)
     await dialog.getByRole('combobox',{name:'Saved revision',exact:true}).selectOption(revision_id)
     await dialog.getByText('Journal source',{exact:true}).waitFor()
-    await dialog.locator('summary').click()
+    await dialog.locator('summary').filter({hasText:'Compare with current revision'}).click()
     await dialog.locator('.cm-mergeView').waitFor()
     const intercept=url=>url.searchParams.get('action')==='theme-copy'
     let applied=false,original

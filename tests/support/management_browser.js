@@ -390,6 +390,14 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await fillPassword("local-create",localPassword);
     await retry("create-local",local,localId,"The existing account or identity matches this request.");
     check(await countAccount(localName)===1,"No duplicate local account");
+    await page.locator("#local-create-login").fill(localName);
+    await fillPassword("local-create",localPassword);
+    await local.locator("input[type=checkbox]").first().check();
+    await local.getByRole("button",{name:"Create account",exact:true}).click();
+    await page.locator("#local-create-taken").waitFor();
+    check(await countAccount(localName)===1&&await pendingCount()===0,"Known duplicate directs to existing permissions");
+    await page.locator("#local-create-login").fill("");
+    await page.locator("#local-create-taken").waitFor({state:"detached"});
     await page.setViewportSize({width:1280,height:844});
 
     // A lost request before the server received it is also uncertain. It
@@ -456,12 +464,20 @@ async function checkManagementBrowser(page, context, { management, control, publ
         check(!!target, "Selected-site destination");
         await manage.nth(index).click();
         await page.waitForURL(new URL(target,page.url()).href);
+        await page.getByRole("heading",{name:"Overview",exact:true}).first().waitFor();
+        await page.getByRole("link",{name:"Accounts",exact:true}).click();
         await page.getByRole("heading", {name:"Accounts",exact:true}).first().waitFor();
     };
     const backToSites = async () => {
         await page.getByRole("link",{name:"Back to sites",exact:true}).click();
         await page.getByRole("heading",{name:"Sites",exact:true}).first().waitFor();
     };
+    const inventorySearch=page.getByLabel("Search address or group",{exact:true});
+    await inventorySearch.fill("localhost");
+    await selectSite(1);
+    await backToSites();
+    check(await inventorySearch.inputValue()==="localhost","Back to sites keeps the inventory query");
+    await inventorySearch.fill("");
     await selectSite(1);
     check((await page.locator("main").innerText()).includes(b), "Selected-site address");
     const selectedAddress=await page.locator(".admin-shell > .admin-sidebar .admin-site").getAttribute("title");
@@ -606,7 +622,7 @@ async function checkLinkedBrowser(page, context, a, b, control) {
     await page.goto(control);
     await login(control,"owner","synthetic-control-password","local");
     const selected=page.locator("article[data-site]").filter({has:page.getByText(b,{exact:true})});
-    await selected.getByRole("link",{name:"Open",exact:true}).click();
+    await selected.getByRole("link",{name:"Accounts",exact:true}).click();
     await page.getByRole("button",{name:"Recover account",exact:true}).waitFor();
     await page.getByRole("button",{name:"Recover account",exact:true}).click();
     const recovery=page.locator("form").filter({has:page.getByLabel("I confirm this exact account should be connected to the selected shared identity.")});
@@ -1089,7 +1105,7 @@ async function checkEditorialBrowser(page, context) {
     const regenerated=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="media-regenerate"&&r.ok());
     await mediaDetail.getByRole("button",{name:"Regenerate",exact:true}).click();
     await regenerated;
-    await mediaDetail.getByText("Optimizing",{exact:true}).waitFor();
+    await mediaDetail.getByText("Ready to use · Optimizing sizes",{exact:true}).waitFor();
     await prepared.waitFor();
     const originalDownload=await link("Download private original").getAttribute("href");
     const uploadedCard=page.getByRole("article",{name:"editorial-browser-fixture.png",exact:true});
