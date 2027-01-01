@@ -65,13 +65,17 @@ pub(crate) struct List {
     /// Select only these site-local identities, including retired terms.
     /// Omit for ordinary discovery. An empty array selects nothing.
     term_ids: Option<Vec<String>>,
+    /// Limit results to categories or tags. Omit for both.
     kind: Option<Kind>,
     /// Literal substring of the name, alias or slug. Persian and Arabic
-    /// variants, whitespace, zero-width joiners and case are folded.
+    /// variants, whitespace, zero-width joiners and case are folded. Required for taxonomy_resolve.
     search: Option<String>,
-    /// Empty selects roots. Omit for all levels, or roots for taxonomy_tree.
+    /// Parent category UUID. Empty string selects roots. Omit for all levels except in
+    /// taxonomy_tree, which starts at the roots.
     parent_id: Option<String>,
+    /// Positive page size. Defaults to 50.
     size: Option<i64>,
+    /// Copy next from the previous page with the same filters. Omit to start.
     after: Option<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -83,74 +87,101 @@ pub(crate) struct Resolve(List);
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Open {
+    /// Term UUID from taxonomy_list or taxonomy_resolve.
     term_id: String,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Usages {
+    /// Category or tag UUID to look up across draft and live posts.
     term_id: String,
+    /// Positive page size. Defaults to 50.
     size: Option<i64>,
+    /// Copy next from the previous page with the same filters. Omit to start.
     after: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Save {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
-    /// New UUID for creation. On edits provide its observed expected_head.
+    /// Fresh UUID for creation or the existing term UUID to edit.
     term_id: String,
+    /// Null on creation. On edit, copy head_revision from taxonomy_open.
     expected_head: Option<String>,
+    /// Choose category or tag on creation and preserve it on edits.
     kind: Kind,
+    /// Nonblank display name.
     name: String,
-    /// Site-local path relative to the kind prefix, with optional subpaths.
+    /// Unique path within the kind, relative to its prefix. Subpaths are allowed.
     slug: String,
+    /// Parent category UUID. Omit for root categories and tags.
     parent_id: Option<String>,
+    /// Archive description. Omit to clear.
     #[serde(default)]
     description: String,
+    /// Alternate names for discovery. Omit to clear all aliases.
     #[serde(default)]
     aliases: Vec<String>,
+    /// Archive title override. Leave empty to use the term name.
     #[serde(default)]
     seo_title: String,
+    /// Archive metadata description. Omit to clear the override.
     #[serde(default)]
     seo_description: String,
-    /// Default true for tags and false for categories.
+    /// Request no indexing of the archive. Defaults to true for tags and false for categories.
     noindex: Option<bool>,
+    /// Site Media UUID. New selections require media:manage. Omit both image fields to clear.
     image_id: Option<String>,
+    /// Exact prepared source_id UUID belonging to image_id.
     image_revision: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Move {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// Category UUID to move.
     term_id: String,
+    /// Current head_revision of that category from taxonomy_open.
     expected_head: String,
-    /// Null moves the category to the root.
+    /// Parent category UUID outside the moved subtree, or null to make a root.
     parent_id: Option<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Merge {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// UUID of the term to retire.
     term_id: String,
+    /// Current head_revision of the retiring term from taxonomy_open.
     expected_head: String,
+    /// Another non-retired term UUID of the same kind. It inherits the source name and aliases.
     replacement_id: String,
-    /// Default to replacement, empty string for roots.
+    /// Parent UUID for child categories. Defaults to replacement_id. Empty string makes roots.
     children_parent_id: Option<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Delete {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// UUID of the term to retire.
     term_id: String,
+    /// Current head_revision of the retiring term from taxonomy_open.
     expected_head: String,
+    /// Another non-retired term UUID of the same kind, or null for no replacement.
     replacement_id: Option<String>,
-    /// Default to replacement or old parent, empty string for roots.
+    /// Parent UUID for child categories. Omit for replacement or old parent. Use "" for roots.
     children_parent_id: Option<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Receipt {
+    /// UUID of this connection’s taxonomy save, move, merge or deletion.
     operation_id: String,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]

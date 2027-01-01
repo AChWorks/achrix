@@ -36,6 +36,7 @@ pub enum Placement {
 pub struct Menu {
     /// Accessible name of the navigation landmark.
     pub name: String,
+    /// Display this menu in the site header or footer.
     pub placement: Placement,
     /// Ordered top-level links.
     pub links: Vec<MenuLink>,
@@ -44,9 +45,11 @@ pub struct Menu {
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MenuLink {
+    /// Nonblank text shown for this link.
     pub label: String,
     /// HTTP(S) URL or reference resolved against the site's public base URL.
     pub href: String,
+    /// Ordered submenu links. Omit for a leaf.
     #[serde(default)]
     pub children: Vec<MenuLink>,
 }
@@ -94,12 +97,19 @@ pub(super) fn resolve_menus(binding: &Binding, menus: &mut [Menu]) -> Result<()>
 #[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Discovery {
+    /// Request that search engines skip indexing site pages.
     pub noindex: bool,
+    /// Request that search engines omit result snippets.
     pub nosnippet: bool,
+    /// Request a robots.txt exclusion for OAI-SearchBot.
     pub openai_search_opt_out: bool,
+    /// Request a robots.txt exclusion for GPTBot.
     pub openai_training_opt_out: bool,
+    /// Request a robots.txt exclusion for Claude-SearchBot.
     pub anthropic_search_opt_out: bool,
+    /// Request a robots.txt exclusion for ClaudeBot.
     pub anthropic_training_opt_out: bool,
+    /// Request a robots.txt exclusion for Google-Extended.
     pub google_extended_opt_out: bool,
 }
 impl Discovery {
@@ -141,23 +151,31 @@ pub struct Redirect {
 pub struct Settings {
     /// Permanent (308) redirects. Paths are relative to the site binding.
     pub redirects: Vec<Redirect>,
-    /// Empty fields use the built-in 404 text.
+    /// Heading for missing pages. Leave empty for the built-in 404 title.
     pub not_found_title: String,
+    /// Text below the 404 heading. Leave empty for the built-in message.
     pub not_found_message: String,
     /// Count missing paths, excluding queries and visitor identifiers.
     pub record_missing: bool,
     /// Exact prepared Media shown next to the site title. Selecting new Media requires media:read.
     pub logo: Option<MediaRef>,
-    /// Exact prepared Media for the browser icon. No private original is served.
+    /// Prepared browser icon. New selections require media:read.
     pub favicon: Option<MediaRef>,
+    /// Public site name.
     pub title: String,
+    /// Public summary of the site.
     pub description: String,
+    /// Site language tag such as fa or en-US. Used for new drafts after publication.
     pub language: String,
+    /// Base site text direction. Used for new drafts after publication.
     pub direction: Direction,
+    /// Path before category slugs, such as category. Leave empty for no prefix.
     pub category_prefix: String,
+    /// Path before tag slugs, such as tag. Leave empty for no prefix.
     pub tag_prefix: String,
     /// Named menus in display order within each placement.
     pub navigation: Vec<Menu>,
+    /// Site-wide metadata and crawler preferences. Omitted flags default to false.
     pub discovery: Discovery,
 }
 impl Default for Settings {
@@ -428,8 +446,12 @@ pub async fn view(
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
+    /// Fresh UUID for the settings revision. Keep it on an identical retry.
     pub revision_id: String,
+    /// Copy head_revision from public_settings_view, including null for the first save.
     pub expected_head: Option<String>,
+    /// Complete settings draft. Start from public_settings_view to preserve values. Omitted fields
+    /// reset to defaults.
     pub settings: Settings,
 }
 #[derive(schemars::JsonSchema, Serialize)]

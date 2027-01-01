@@ -17,8 +17,11 @@ use std::collections::BTreeMap;
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct History {
+    /// Copy id from the post or page returned by content_list.
     content_id: String,
+    /// Copy next from the previous history page for this item.
     after: Option<String>,
+    /// Positive page size. Defaults to 25.
     size: Option<i64>,
 }
 impl History {
@@ -38,6 +41,7 @@ impl History {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Observe {
+    /// Copy id from the post or page returned by content_list.
     content_id: String,
 }
 impl Observe {
@@ -50,7 +54,9 @@ impl Observe {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Preview {
+    /// Copy id from the post or page returned by content_list.
     content_id: String,
+    /// Copy id from the chosen content_history entry.
     revision_id: String,
 }
 #[derive(JsonSchema, Serialize)]
@@ -159,7 +165,9 @@ impl store::LockChange {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SettingsView {
+    /// Copy history.next to continue through settings revisions.
     after: Option<String>,
+    /// Exact settings revision UUID. Omit to view the latest draft.
     revision_id: Option<String>,
 }
 impl SettingsView {
@@ -205,8 +213,11 @@ impl Choice {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Presentation {
+    /// Retained revision UUID. Send explicit null for default settings or the built-in Theme.
     revision_id: Choice,
+    /// Copy intent_version from publication_review.
     expected_intent: String,
+    /// Copy active_generation from the same review, including null.
     expected_generation: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
@@ -245,9 +256,13 @@ impl ThemeSelect {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
+    /// Copy id from the post or page returned by content_list.
     content_id: String,
+    /// Saved revision UUID. Explicit null queues withdrawal or cancels a pending first publication.
     revision_id: Choice,
+    /// Copy intent_version from publication_review.
     expected_intent: String,
+    /// Copy active_generation from the same review, including null.
     expected_generation: Option<String>,
 }
 impl Selection {
@@ -268,9 +283,11 @@ impl Selection {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Review {
+    /// Copy pending.next to inspect the next page before applying the batch.
     after: Option<String>,
+    /// Positive number of pending items per page. Defaults to 25.
     size: Option<i64>,
-    /// Return this selection even when it is outside the pending page.
+    /// Post or page UUID to include as focused_content even outside this pending page.
     content_id: Option<String>,
 }
 impl Review {
@@ -292,6 +309,7 @@ impl Review {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Batch {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
     /// Exact intent_version from publication_review.
     expected_intent: String,
@@ -320,6 +338,7 @@ impl Batch {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchStatus {
+    /// UUID sent to publication_apply by this connection.
     operation_id: String,
 }
 impl BatchStatus {

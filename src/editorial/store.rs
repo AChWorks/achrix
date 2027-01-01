@@ -20,7 +20,9 @@ pub(crate) mod bulk;
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TermLink {
+    /// Category or tag UUID from taxonomy_list. Include each term once. Add only current terms.
     pub term_id: String,
+    /// Set true for at most one category. Defaults to false.
     #[serde(default)]
     pub is_primary: bool,
 }
@@ -44,20 +46,31 @@ fn validate_terms(kind: Kind, terms: &mut [TermLink]) -> Result<()> {
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     pub operation_id: String,
+    /// Fresh UUID for new content. Keep this ID across all revisions.
     pub content_id: String,
+    /// Null on creation. For edits, copy head_revision from content_open or content_observation.
     pub expected_head: Option<String>,
+    /// Choose post or page on creation and preserve it on edits.
     pub kind: Kind,
-    /// Omit to retain the parent's assignments. An empty array clears them.
+    /// Post assignments only. Omit to keep existing terms or send an empty array to clear them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terms: Option<Vec<TermLink>>,
+    /// Use the version returned by draft_defaults.
     #[schemars(extend("const" = SCHEMA_VERSION))]
     pub schema_version: i32,
+    /// Visible title. Use nonblank text when saving a revision.
     pub title: String,
+    /// Summary for discovery metadata. Use an empty string for no summary.
     pub description: String,
+    /// Site path starting with /, without a query or fragment. For example, /news/first-post.
     pub route: String,
+    /// Content language tag such as fa or en-US. Start with draft_defaults.
     pub language: String,
+    /// Base text direction for the revision. Use auto for automatic detection.
     pub direction: Direction,
+    /// Complete doc with at least one block. Start with the document from draft_defaults.
     #[schemars(schema_with = "super::document::schema")]
     pub document: Value,
 }
@@ -739,8 +752,11 @@ pub struct EditLock {
 #[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockChange {
+    /// Copy id from the post or page returned by content_list.
     pub content_id: String,
+    /// Fresh UUID to acquire. Use the exact current edit_lock.id to release.
     pub lock_id: String,
+    /// True to lock, false to release. Releasing another actor’s lock requires locks:recover.
     pub acquire: bool,
 }
 #[derive(schemars::JsonSchema, Debug, Serialize)]
@@ -794,9 +810,13 @@ pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> R
 #[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Restore {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     pub operation_id: String,
+    /// Copy id from the post or page returned by content_list.
     pub content_id: String,
+    /// Historical revision UUID to copy into a new draft.
     pub revision_id: String,
+    /// Current head_revision from content_open or content_observation.
     pub expected_head: String,
 }
 /// Restore the authoritative retained source, not a browser reserialization.
@@ -862,8 +882,11 @@ fn draft_from_revision(
 #[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageSelection {
+    /// Fresh UUID per item. Keep it on an identical retry.
     pub operation_id: String,
+    /// Copy id from the post or page returned by content_list.
     pub content_id: String,
+    /// Current head_revision from content_open or content_observation.
     pub expected_head: String,
 }
 

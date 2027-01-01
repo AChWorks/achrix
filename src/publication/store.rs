@@ -358,8 +358,11 @@ fn theme_id(value: &str) -> Result<Option<String>> {
 #[derive(schemars::JsonSchema, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preconditions {
+    /// Copy the intent version string from the matching publication review.
     pub expected_intent: String,
+    /// Copy the reviewed generation UUID, or null before the first activation.
     pub expected_generation: Option<String>,
+    /// Copy the exact dependency digest from that same review.
     pub expected_dependencies: String,
 }
 

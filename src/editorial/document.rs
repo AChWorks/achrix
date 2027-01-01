@@ -34,13 +34,16 @@ impl Direction {
 #[derive(JsonSchema, Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MediaRef {
+    /// Site Media UUID from media_ready_list.
     pub media_id: String,
+    /// Exact prepared source_id UUID for that item.
     pub source_revision: String,
 }
 
 #[derive(JsonSchema, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirAttrs {
+    /// Local text direction. Omit to inherit.
     #[serde(default)]
     dir: Option<Direction>,
 }
@@ -48,12 +51,15 @@ struct DirAttrs {
 #[derive(JsonSchema, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DocumentAttrs {
+    /// Override the revision direction for the document body.
     dir: Option<Direction>,
+    /// Explicit public author credit. Omit to show no byline.
     byline: Option<String>,
     /// Optional per-item discovery metadata. Omitted and blank values use automatic defaults.
     seo: Option<Box<SeoAttrs>>,
+    /// Prepared image for the article, separate from the body blocks.
     featured_image: Option<MediaAttrs>,
-    /// Pages only. Leave unset for a post.
+    /// For pages, use a layout key from page_templates. Omit for posts.
     page_template: Option<String>,
 }
 
@@ -78,8 +84,10 @@ struct SeoAttrs {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = crate::schema::portable_integers)]
 struct HeadingAttrs {
+    /// Heading rank from 1 to 6.
     #[schemars(range(min = 1, max = 6))]
     level: u8,
+    /// Heading direction. Omit to inherit.
     #[serde(default)]
     dir: Option<Direction>,
 }
@@ -91,10 +99,13 @@ fn one() -> i32 {
 #[derive(JsonSchema, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OrderedAttrs {
+    /// List direction. Omit to inherit.
     #[serde(default)]
     dir: Option<Direction>,
+    /// First list number. Defaults to 1.
     #[serde(default = "one")]
     start: i32,
+    /// Marker style for decimal, alphabetic or Roman numbering.
     #[serde(default, rename = "type")]
     #[schemars(extend("enum" = [null, "1", "a", "A", "i", "I"]))]
     numbering: Option<String>,
@@ -103,13 +114,15 @@ struct OrderedAttrs {
 #[derive(JsonSchema, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MediaAttrs {
-    /// Site Media UUID. Adding a new reference requires media:manage.
+    /// Site Media UUID. Adding a new draft reference requires media:read or media:manage.
     media_id: String,
     /// Exact prepared source_id UUID of that Media item.
     source_revision: String,
     /// Optional visible caption, independent of the image's alternative text.
     caption: Option<String>,
+    /// Text alternative for the image. Use an empty string for decorative images.
     alt: String,
+    /// Image block direction. Omit to inherit.
     #[serde(default)]
     dir: Option<Direction>,
 }
@@ -120,15 +133,19 @@ struct ButtonAttrs {
     /// Uses the same URL policy as an inline link.
     #[schemars(extend("minLength" = 1, "x-allowed-schemes" = LINK_SCHEMES))]
     href: String,
+    /// Nonblank link text displayed on the button.
     #[schemars(extend("minLength" = 1))]
     label: String,
+    /// Button text direction. Omit to inherit.
     dir: Option<Direction>,
 }
 
 #[derive(JsonSchema, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodeAttrs {
+    /// Code language label such as rust.
     language: Option<String>,
+    /// Code direction. Omit to inherit.
     dir: Option<Direction>,
 }
 
@@ -139,6 +156,7 @@ struct SharedAttrs {
     block_id: String,
     /// UUID of the exact revision whose content is embedded.
     revision_id: String,
+    /// Embedded block direction. Omit to inherit.
     dir: Option<Direction>,
 }
 
@@ -148,12 +166,16 @@ struct LinkAttrs {
     /// Relative URL or an absolute URL with one of the listed schemes.
     #[schemars(extend("minLength" = 1, "x-allowed-schemes" = LINK_SCHEMES))]
     href: String,
+    /// Browsing target such as _blank for a new tab or window.
     #[serde(default)]
     target: Option<String>,
+    /// Space-separated link relationships such as sponsored or nofollow.
     #[serde(default)]
     rel: Option<String>,
+    /// CSS classes for the link.
     #[serde(default)]
     class: Option<String>,
+    /// Supplementary text for the link title attribute.
     #[serde(default)]
     title: Option<String>,
 }
@@ -166,14 +188,17 @@ struct NoAttrs {}
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum Mark {
     Bold {
+        /// Omit or use an empty object.
         #[serde(default)]
         attrs: NoAttrs,
     },
     Italic {
+        /// Omit or use an empty object.
         #[serde(default)]
         attrs: NoAttrs,
     },
     Link {
+        /// Link destination and optional HTML link attributes.
         attrs: LinkAttrs,
     },
 }
@@ -182,113 +207,148 @@ enum Mark {
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum Node {
     Doc {
+        /// Document metadata and body direction.
         #[serde(default)]
         attrs: DocumentAttrs,
+        /// One or more top-level blocks in reading order.
         #[schemars(transform = blocks)]
         content: Vec<Node>,
     },
     Paragraph {
+        /// Paragraph direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// Text and hardBreak nodes. Omit for an empty paragraph.
         #[serde(default)]
         #[schemars(transform = inline)]
         content: Vec<Node>,
     },
     Heading {
+        /// Heading rank and optional direction.
         attrs: HeadingAttrs,
+        /// Heading text and hardBreak nodes.
         #[serde(default)]
         #[schemars(transform = inline)]
         content: Vec<Node>,
     },
     Blockquote {
+        /// Quotation direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// One or more quoted blocks.
         #[schemars(transform = blocks)]
         content: Vec<Node>,
     },
     BulletList {
+        /// List direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// One or more listItem nodes.
         #[schemars(transform = list)]
         content: Vec<Node>,
     },
     OrderedList {
+        /// Numbering and direction. Use an empty object for defaults.
         attrs: OrderedAttrs,
+        /// One or more listItem nodes.
         #[schemars(transform = list)]
         content: Vec<Node>,
     },
     ListItem {
+        /// Item direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// Start with a paragraph. Additional blocks may include nested lists.
         #[schemars(transform = list_item)]
         content: Vec<Node>,
     },
     /// Rectangular grid. All rows must have the same number of cells.
     Table {
+        /// Table direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// One or more tableRow nodes of equal width.
         #[schemars(transform = rows)]
         content: Vec<Node>,
     },
     TableRow {
+        /// Row direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// One or more tableHeader or tableCell nodes.
         #[schemars(transform = cells)]
         content: Vec<Node>,
     },
     TableHeader {
+        /// Header cell direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// One or more paragraphs for the header.
         #[schemars(transform = paragraphs)]
         content: Vec<Node>,
     },
     TableCell {
+        /// Cell direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// One or more paragraphs for the cell.
         #[schemars(transform = paragraphs)]
         content: Vec<Node>,
     },
     CodeBlock {
+        /// Language label and direction.
         #[serde(default)]
         attrs: CodeAttrs,
+        /// Unmarked text nodes. Include line breaks in the text.
         #[serde(default)]
         #[schemars(transform = code)]
         content: Vec<Node>,
     },
     /// Links to non-empty headings in document order.
     TableOfContents {
+        /// Direction for the generated outline.
         #[serde(default)]
         attrs: DirAttrs,
     },
     Button {
+        /// Destination and visible button label.
         attrs: ButtonAttrs,
     },
     Gallery {
+        /// Gallery direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// One or more mediaReference nodes in display order.
         #[schemars(transform = images)]
         content: Vec<Node>,
     },
     /// Pinned snapshot of one shared revision. Cannot contain shared blocks.
     #[serde(rename = "sharedBlock")]
     Shared {
+        /// Block and revision IDs from block_list. Saving requires content:read.
         attrs: SharedAttrs,
+        /// Copy snapshot from that block revision unchanged.
         #[schemars(transform = blocks)]
         content: Vec<Node>,
     },
     MediaReference {
+        /// Prepared Media identity, alternative text and optional caption.
         attrs: MediaAttrs,
     },
     Text {
+        /// Nonempty plain text. Use marks for inline formatting.
         #[schemars(extend("minLength" = 1))]
         text: String,
+        /// Apply each mark type at most once. Omit inside code blocks.
         #[serde(default)]
         #[schemars(transform = unique_marks)]
         marks: Vec<Mark>,
     },
     HardBreak {
+        /// Line break direction.
         #[serde(default)]
         attrs: DirAttrs,
+        /// Formatting on the break. Use each mark type at most once.
         #[serde(default)]
         #[schemars(transform = unique_marks)]
         marks: Vec<Mark>,

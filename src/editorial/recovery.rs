@@ -14,32 +14,42 @@ use uuid::Uuid;
 #[derive(JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
+    /// Private working draft. Title, route and language may be incomplete, but document structure
+    /// must be valid.
     pub draft: Draft,
+    /// True if the writer manually changed the route.
     pub route_edited: bool,
 }
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Write {
+    /// Fresh UUID for this snapshot. Keep it on an identical retry.
     pub id: String,
+    /// ID of the same item’s recovery copy to replace, or null to start a separate copy.
     pub previous_id: Option<String>,
+    /// Complete private working copy. Saving it creates no content revision.
     pub snapshot: Snapshot,
 }
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Exact {
+    /// Copy id from one of your draft_recoveries entries.
     pub id: String,
 }
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct List {
+    /// Choose the post or page recovery list.
     pub kind: Kind,
-    /// Omit to list this writer's own copies of this kind across documents.
+    /// Limit to one content UUID. Omit to list your copies across documents of this kind.
     pub content_id: Option<String>,
     /// Select only copies that have no saved base revision.
     #[serde(default)]
     pub new_only: bool,
+    /// Copy next from the previous page with the same filters. Omit to start.
     pub after: Option<String>,
+    /// Positive page size. Defaults to 25.
     pub size: Option<i64>,
 }
 #[derive(JsonSchema, Serialize, db::FromRow)]
@@ -183,6 +193,7 @@ impl Exact {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Discard {
+    /// Exact snapshot UUID from draft_recoveries to discard.
     id: String,
 }
 impl Discard {
