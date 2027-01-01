@@ -2501,7 +2501,7 @@ def main():
     restart = sub.add_parser("restart")
     restart.add_argument("--health-timeout", type=float, default=30)
     register = sub.add_parser("domain-register", allow_abbrev=False)
-    for name in ("site", "domain", "artifact", "before", "after"):
+    for name in ("site", "domain", "artifact"):
         register.add_argument("--" + name, required=True)
     setup = sub.add_parser("setup")
     setup.add_argument("--site")
@@ -2575,8 +2575,12 @@ def main():
                               getattr(args, "health_timeout", 30), args.command == "plan", release,
                               getattr(args, "expected_review", None))
             elif args.command == "domain-register":
-                install.domain_register(args.site, args.domain, args.artifact, args.before, args.after,
-                                        sys.stdin.buffer.read())
+                review = json.load(sys.stdin.buffer)
+                require(isinstance(review, dict) and set(review) == {"before", "after", "topology"}
+                        and all(isinstance(item, str) for item in review.values()),
+                        "Expected the reviewed domain configuration on standard input")
+                install.domain_register(args.site, args.domain, args.artifact, review["before"], review["after"],
+                                        review["topology"].encode())
             elif args.command == "setup":
                 install.setup(args.site, args.public_url, args.management_url)
             elif args.command == "diagnostics":
