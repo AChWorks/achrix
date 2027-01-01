@@ -2586,11 +2586,17 @@ class DomainSetupTests(unittest.TestCase):
             installer.setup_domain(self.state, self.path, self.domain)
 
     def test_domain_input(self):
-        self.assertEqual(installer.domain_name(" HTTPS://Blog.Example.org./ "), "blog.example.org")
+        self.assertEqual(installer.domain_name(" HTTPS://Blog.Example.org./ ", None, None), "blog.example.org")
         for entry in ["localhost", "-v.test", "x.test:443", "x.test/a", "a..test", "127.0.0.1",
                       "x.test;id", "x@b.test", "*.*", "x.test\n--option"]:
             with self.subTest(entry=entry), self.assertRaises(installer.InstallError):
-                installer.domain_name(entry)
+                installer.domain_name(entry, None, None)
+        installer.user_run.return_value = b'{"hosts":["xn--fa-hia.example"]}'
+        helper = self.root / "scripts/host-lifecycle.py"
+        self.assertEqual(installer.domain_name("faß.example", None, helper), "xn--fa-hia.example")
+        installer.user_run.assert_called_once_with(None, [self.root / "achrix", "--validate-install-bindings",
+                                                         "https://faß.example", "https://faß.example/management"],
+                                                   capture=True)
 
     def test_no_dns_shows_records_without_writing(self):
         self.dns.side_effect = [{"addresses": []}, {"addresses": ["192.0.2.1", "2001:db8::1"]}]
@@ -2610,6 +2616,24 @@ class DomainSetupTests(unittest.TestCase):
             self.issue.assert_not_called()
             self.prepare.assert_not_called()
             self.admin.assert_not_called()
+
+    def test_tls_on_http_port_is_rejected_before_certificate_and_enrollment(self):
+        self.state["native_binding_preview"] = dict(public_url="https://first.test:80/",
+                                                    management_url="https://first.test:80/management")
+        with self.assertRaisesRegex(installer.ingress.IngressError, "port 80"):
+            self.setup_site()
+        self.assertFalse(self.path.exists())
+        for action in (self.register, self.certs, self.issue, self.prepare, self.admin, self.activation):
+            action.assert_not_called()
+
+    def test_implicit_default_stays_intact(self):
+        self.state["direct_activation"]["addresses"] = ["0.0.0.0"]
+        installer.domain_nginx.return_value = (["/nginx"], {"http_conflicts": {"0.0.0.0": "implicit-default"}})
+        with self.assertRaisesRegex(installer.InstallError, "implicit default"):
+            self.setup_site()
+        self.assertFalse(self.path.exists())
+        self.register.assert_not_called()
+        self.issue.assert_not_called()
 
     def test_dns_and_topology_drift(self):
         self.dns.side_effect = [{"addresses": [ip]} for ip in ("192.0.2.1", "192.0.2.2", "192.0.2.3")]

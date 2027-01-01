@@ -146,6 +146,9 @@ class RetainedOperatorTests(unittest.TestCase):
             with patch.object(sys, "argv", ["achrix", "--purge"]):
                 self.source.installed_main()
             self.assertIn("--purge", run.call_args.args[0])
+            with patch.object(sys, "argv", ["achrix", "--add-site", "وبلاگ.example"]):
+                self.source.installed_main()
+            self.assertEqual(run.call_args.args[0][3:], [argv[3], "--add-site=وبلاگ.example"])
             self.assertEqual(self.api.downloads, 0)
         self.assertEqual(len(self.host.operator_files(self.state)), len(self.source.INSTALLER_TOOLS) + 3)
 

@@ -658,23 +658,66 @@ def dump_directives(dump, main=None, owned=None):
             yield from nginx_directives(files, filename, base, str(owned), visited)
 
 
-def http_host_claimed(dump, host, main):
-    """Check exact HTTP names, including the apex of Nginx's .example shortcut.
+def server_name_matches(name, host):
+    if name.startswith("~"):
+        # GNU grep -P uses PCRE on the supported Linux hosts. Keep sibling
+        # regular expressions out of process arguments and diagnostics.
+        pattern = name[1:]
+        require(pattern and "\n" not in pattern, "Review the Nginx server name pattern")
+        with tempfile.TemporaryFile() as rules:
+            rules.write(os.fsencode(pattern) + b"\n")
+            rules.seek(0)
+            flags = "-Piq" if re.search("[A-Z]", pattern) else "-Pq"
+            match = subprocess.run(["/usr/bin/grep", flags, "-f", f"/proc/self/fd/{rules.fileno()}"],
+                                   pass_fds=(rules.fileno(),), input=host.encode() + b"\n",
+                                   env={"LC_ALL": "C"}, capture_output=True, check=False)
+        require(match.returncode in (0, 1), "Check the Nginx server name pattern and PCRE support")
+        return match.returncode == 0
+    if name == "$hostname":
+        name = socket.gethostname()
+    name = name.lower().rstrip(".")
+    if name.startswith("*."):
+        return host.endswith(name[1:])
+    if name.startswith("."):
+        return host == name[1:] or host.endswith(name)
+    if name.endswith(".*"):
+        return host.startswith(name[:-1])
+    return name == host
 
-    Include the installation's own servers too. This preflight is for a new
-    hostname, before requesting a certificate or adding the new virtual host.
-    """
+
+def listener_endpoint(endpoint):
+    if re.fullmatch(r"[0-9]+(?:-[0-9]+)?", endpoint):
+        return "*", endpoint
+    if ":" in endpoint and not endpoint.endswith("]"):
+        return endpoint.rsplit(":", 1)
+    return endpoint, "80"
+
+
+def http_host_claimed(dump, host, main, *, ports=(80, 443), owned=None):
+    """Check server names only on the TCP ports used by the new site."""
     host = host.lower().rstrip(".")
     stack = []
-    for fields, mark in dump_directives(dump, main):
+    for fields, mark in dump_directives(dump, main, owned):
         if mark == "{":
             stack.append(fields[0] if fields else "")
+            if stack == ["http", "server"]:
+                names, listens = [], []
         elif mark == "}":
+            if stack == ["http", "server"] and (any(listens) if listens else 80 in ports):
+                if any(server_name_matches(name, host) for name in names):
+                    return True
             if stack:
                 stack.pop()
-        elif stack == ["http", "server"] and fields[:1] == ["server_name"]:
-            if any(name.lower().rstrip(".") in (host, "." + host) for name in fields[1:]):
-                return True
+        elif stack == ["http", "server"]:
+            if fields[:1] == ["server_name"]:
+                names.extend(fields[1:])
+            if fields[:1] == ["listen"] and len(fields) >= 2:
+                if fields[1].startswith("unix:") or {"udp", "quic"}.intersection(fields[2:]):
+                    listens.append(False)
+                    continue
+                _, port = listener_endpoint(fields[1])
+                start, _, end = port.partition("-")
+                listens.append(not start.isdecimal() or any(int(start) <= p <= int(end or start) for p in ports))
     return False
 
 
@@ -700,12 +743,7 @@ def http_listener_conflicts(dump, owned=None, main=None):
             endpoint = fields[1]
             if endpoint.startswith("unix:"):
                 continue
-            if re.fullmatch(r"[0-9]+(?:-[0-9]+)?", endpoint):
-                address, port = "*", endpoint
-            elif ":" in endpoint and not endpoint.endswith("]"):
-                address, port = endpoint.rsplit(":", 1)
-            else:
-                address, port = endpoint, "80"
+            address, port = listener_endpoint(endpoint)
             start, _, end = port.partition("-")
             if start.isdecimal() and not int(start) <= 80 <= int(end or start):
                 continue
@@ -752,7 +790,8 @@ def native_dump(dump):
     return b"".join(parts)
 
 
-def checked_service_configuration(argv, include=None, *, new_host=None, runner=subprocess.run, parse_dump=native_dump):
+def checked_service_configuration(argv, include=None, *, new_host=None, ports=(80, 443),
+                                  exclude_owned=False, runner=subprocess.run, parse_dump=native_dump):
     """Check the full observed native configuration and the exact include.
 
     The complete nginx -T output stays local; unrelated vhosts can contain
@@ -796,7 +835,8 @@ def checked_service_configuration(argv, include=None, *, new_host=None, runner=s
             observation["state"] = "candidate-include-not-loaded"
     verified = observation["state"] == "candidate-config-verified" and loaded is not False
     if verified and new_host is not None:
-        claim["host_claimed"] = http_host_claimed(result.stdout or b"", new_host, main)
+        claim["host_claimed"] = http_host_claimed(result.stdout or b"", new_host, main, ports=ports,
+                                                  owned=include if exclude_owned else None)
     return {**claim, **observation,
             "http_conflicts": http_listener_conflicts(result.stdout or b"", include, main) if verified else {},
             "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,

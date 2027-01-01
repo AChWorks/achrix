@@ -49,6 +49,17 @@ def invoke(*args, data=None, **settings):
     return call
 
 
+def native_preview(account, command, *, capture):
+    assert capture and command[0] == app
+    return invoke(*command[1:]).stdout
+
+
+with patch.object(host, "user_run", native_preview):
+    for label, canonical in (("faß.example", "xn--fa-hia.example"), ("وبلاگ.example", "xn--mgbb8fo23c.example")):
+        for value in (label, canonical):
+            assert host.domain_name(value, None, app.parent / "scripts/host-lifecycle.py") == canonical
+
+
 for scope in ("control", "site-pool:" + origin["site_data_pools"][0]["id"]):
     invoke("migrate", "--force", ACHRIX_MIGRATION_TARGET=scope)
 invoke("achrix:register-site", state["site"], "--public-origin", state["public_url"],

@@ -939,6 +939,8 @@ async function enrollment(browser,locale){
       await domain.fill(invalid)
       assert.equal(await copy.count(),0)
     }
+    await domain.fill('faß.example')
+    await dialog.getByText('achrix --add-site xn--fa-hia.example',{exact:true}).waitFor()
     await domain.fill('https://Blog.Example.org/')
     await dialog.getByText('achrix --add-site blog.example.org',{exact:true}).waitFor()
     await copy.click()
@@ -948,7 +950,7 @@ async function enrollment(browser,locale){
     await button('Refresh','تازه‌سازی').click()
     await button('Set up a new domain','راه‌اندازی دامنهٔ جدید').click()
     await domain.fill('وبلاگ.example')
-    assert.match(await dialog.locator('code').innerText(),/^achrix --add-site xn--[a-z0-9-]+\.example$/)
+    assert.equal(await dialog.locator('code').innerText(),'achrix --add-site xn--mgbb8fo23c.example')
     await button('Use prepared storage','استفاده از فضای آماده').click()
     await select.selectOption(target.site_id)
     await fields.first().fill('https://site.test/journal/')

@@ -489,6 +489,7 @@ http {
     include owned.conf;
     server { listen 80; include names.conf; }
     server { listen [::]:443 ssl; server_name .apex.test; }
+    server { server_name only.other.test; listen 8443; }
     server { server_name *.wild.test; return 200 "server_name text.test;"; }
 }
 stream { server { listen 5000; server_name stream.test; } }
@@ -503,14 +504,15 @@ server_name first.test 'Neighbor.test' retained.test.;
                 ["/usr/sbin/nginx"], "/fixture/owned.conf", parse_dump=lambda data: data,
                 runner=lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, dump, b""), **options)
         self.assertNotIn("host_claimed", inspect())
-        for host in ("owned.test", "first.test", "NEIGHBOR.TEST", "retained.test", "apex.test"):
+        for host in ("owned.test", "first.test", "NEIGHBOR.TEST", "retained.test", "apex.test", "sub.apex.test",
+                     "another.sub.wild.test"):
             with self.subTest(host=host):
                 result = inspect(new_host=host)
                 self.assertTrue(result["shared_configuration_verified"])
                 self.assertTrue(result["include_loaded"])
                 self.assertTrue(result["host_claimed"])
                 self.assertNotIn("Neighbor.test", json.dumps(result))
-        for host in ("wild.test", "text.test", "stream.test", "comment.test", "other.test"):
+        for host in ("wild.test", "text.test", "stream.test", "comment.test", "other.test", "only.other.test"):
             self.assertFalse(inspect(new_host=host)["host_claimed"], host)
 
     def test_service_reader_inventory_checks_all_pids_and_stable_invocation(self):
@@ -819,7 +821,7 @@ uwsgi_temp_path "{body}"; scgi_temp_path "{body}";
 include "{include_path}";
 {redirect}
 server {{ listen 127.0.0.1:{clear} default_server; server_name sibling.test; return 204; }}
-server {{ listen 127.0.0.1:{tls} ssl; server_name unrelated.test;
+server {{ listen 127.0.0.1:{tls} ssl; server_name unrelated.test *.wild.test .apex.test office.* ~^staff[0-9]+[.]test$;
 ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 "unrelated"; }} }}
 }}''')
             args = [str(nginx), '-p', str(work), '-c', str(conf)]
@@ -835,11 +837,16 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                     connection.close()
             try:
                 subprocess.run([*args, '-t'], check=True, capture_output=True)
-                full = ingress.checked_service_configuration(args, include_path, new_host="unrelated.test")
+                def check_name(host, **options):
+                    return ingress.checked_service_configuration(args, include_path, new_host=host,
+                                                                 ports=(clear, tls), **options)
+                full = check_name("unrelated.test")
                 self.assertTrue(full["host_claimed"], full)
                 self.assertTrue(full["shared_configuration_verified"], full)
-                self.assertTrue(ingress.checked_service_configuration(args, include_path, new_host="blog.test")["host_claimed"])
-                self.assertFalse(ingress.checked_service_configuration(args, include_path, new_host="unused.test")["host_claimed"])
+                self.assertTrue(check_name("blog.test")["host_claimed"])
+                self.assertFalse(check_name("blog.test", exclude_owned=True)["host_claimed"])
+                for unused in ("unused.test", "wild.test", "staff.test", "notapex.test", "officer.test"):
+                    self.assertFalse(check_name(unused)["host_claimed"])
                 self.assertTrue(full["include_loaded"], full)
                 self.assertFalse(full["activation_verified"])
                 self.assertFalse(ingress.checked_service_configuration(
@@ -868,6 +875,9 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                         connection.close()
                 self.assertEqual(blog_home(), (200, b'second:/'))
                 self.assertEqual(get('/'), (200, b'public:/'))
+                for name in ("sub.wild.test", "apex.test", "sub.apex.test", "office.example.test", "staff5.test"):
+                    self.assertTrue(check_name(name, exclude_owned=True)["host_claimed"], name)
+                    self.assertEqual(get("/", name), (200, b"unrelated"))
                 guest = ingress.probe_management(blog["management_url"] + "/guest",
                                                  connect_address="127.0.0.1", context=blog_context)
                 self.assertEqual(guest["state"], "guest-management-verified")

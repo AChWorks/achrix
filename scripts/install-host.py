@@ -1993,7 +1993,10 @@ def apply_direct_activation(state, state_path):
             check_http_redirects(before, record["configuration"])
             require(before["shared_configuration_verified"], "Existing Nginx configuration failed revalidation")
         root_owned_file(include, owned[0][1], previous=owned[0][2])
-        checked = ingress.checked_service_configuration(record["original_argv"], include)
+        domain = state.get("pending_domain", {}).get("domain")
+        options = {"new_host": domain, "exclude_owned": True} if domain else {}
+        checked = ingress.checked_service_configuration(record["original_argv"], include, **options)
+        require(not checked.get("host_claimed"), "Another Nginx server now claims the reviewed domain")
         check_http_redirects(checked, record["configuration"])
         if checked.get("njs_unavailable"):
             raise MissingNjs("Actual native configuration cannot load the HTTP njs adapter")
@@ -2177,12 +2180,21 @@ def obtain_direct_certificates(state, state_path):
     return certificates
 
 
-def domain_name(value):
-    value = re.sub(r"^https://", "", value.strip(), flags=re.I).removesuffix("/").removesuffix(".")
-    try:
-        domain = value.encode("idna").decode("ascii").lower()
-    except UnicodeError:
-        raise InstallError("Enter a valid domain, for example blog.example.org") from None
+def domain_name(value, account, helper):
+    domain = re.sub(r"^https://", "", value.strip(), flags=re.I).removesuffix("/").removesuffix(".")
+    if not domain.isascii():
+        # Use the same WHATWG conversion as the panel. Python's built-in
+        # IDNA 2003 codec would silently turn ß into a different DNS name.
+        require(not re.search(r"[\s\\/?#@%:\x00-\x1f\x7f]", domain), "Enter only the domain name")
+        url = "https://" + domain
+        try:
+            preview = json.loads(user_run(account, [helper.parent.parent / "achrix",
+                                      "--validate-install-bindings", url, url + "/management"], capture=True))
+            domain, = preview["hosts"]
+            require(isinstance(domain, str) and domain.isascii(), "Invalid domain")
+        except (ValueError, KeyError, TypeError):
+            raise InstallError("Enter a valid domain, for example blog.example.org") from None
+    domain = domain.lower()
     labels = domain.split(".")
     require(len(labels) > 1 and len(domain) <= 253 and not labels[-1].isdigit() and
             all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in labels),
@@ -2251,6 +2263,23 @@ def domain_nginx(previous, domain):
     return start, checked
 
 
+def review_domain_listeners(state, previous, request, checked):
+    # Validate the combined listener set before Certbot or site enrollment.
+    # An existing site can use a custom TLS port, including port 80.
+    extras = []
+    for name, row in previous.get("domains", {}).items():
+        require(verified_direct_certificate(name, row["certificate"]),
+                f"Renew or recover the certificate for {name} before changing Nginx")
+        extras.append((domain_bindings(name), site_paths(state, row["site"])[1]))
+    extras.append((domain_bindings(request["domain"]), site_paths(state, request["site"])[1]))
+    sites = ingress.site_groups(state["native_binding_preview"], publication_root(state), extras,
+                                control_url=request["control_url"])
+    redirects = "\n".join(block for groups, _ in sites
+                          for block in ingress.http_redirects(groups, previous["addresses"]))
+    check_http_redirects(checked, redirects)
+    check_http_owners(previous["unit"], redirects)
+
+
 def domain_certificate(state, domain, site, pair):
     if pair:
         require(verified_direct_certificate(domain, pair), "Certificate changed. Check its name, key and trust.")
@@ -2316,16 +2345,17 @@ def verify_domain(account, helper, domain, control_url):
 
 def add_domain(value):
     require(os.geteuid() == 0, "Use the installed achrix command as the server administrator")
-    domain = domain_name(value)
     with state_lock() as path:
         state = read_state(path)
         require(source.first_use_complete(state) and "operator" in state and "purge" not in state and
                 state.get("ingress") == "direct" and state.get("direct_configured"),
                 "Use a completed Direct HTTPS installation. For external routing, prepare storage and use Control → Sites.")
-        setup_domain(state, path, domain)
+        setup_domain(state, path, value)
 
 
-def setup_domain(state, path, domain):
+def setup_domain(state, path, value):
+    account, helper, _, status = source.observe_runtime(state)
+    domain = domain_name(value, account, helper)
     pending = state.get("pending_domain")
     current = state["direct_activation"]
     if pending:
@@ -2333,7 +2363,6 @@ def setup_domain(state, path, domain):
     else:
         require(current["phase"] == "configured" and not current.get("previous"),
                 "Finish the existing direct HTTPS setup first")
-    account, helper, _, status = source.observe_runtime(state)
     require(source.settled_active(status) and status.get("artifact") and status["backend_port"] == state["port"],
             "Check the active application version, port and pending operations")
     previous = current.get("previous", current)
@@ -2360,7 +2389,7 @@ def setup_domain(state, path, domain):
             rollback_direct_activation(state, path)
             raise InstallError("Previous Nginx configuration restored. Repeat this command to resume.")
     else:
-        domain_nginx(previous, domain)
+        _, checked = domain_nginx(previous, domain)
     resolved = domain_dns(state, domain)
     topology = HOME / "config/topology.json"
     raw = user_read(account, topology)
@@ -2372,6 +2401,8 @@ def setup_domain(state, path, domain):
         require(hashlib.sha256(raw).hexdigest() == request["before"],
                 "The protected topology changed. Check the existing installation.")
         review_control(state, request, raw)
+    if not current.get("previous"):
+        review_domain_listeners(state, previous, request, checked)
     proposed = domain_topology(state, request, raw)
     request["after"] = hashlib.sha256(proposed).hexdigest()
     private, publication = site_paths(state, site)
@@ -2401,7 +2432,8 @@ def setup_domain(state, path, domain):
     require(set(ingress.resolve_origin(domain, 443)["addresses"]) == set(resolved), "DNS changed. Review the domain again.")
     request["certificate"] = domain_certificate(state, domain, site, pair)
     if not current.get("previous"):
-        domain_nginx(previous, domain)
+        _, checked = domain_nginx(previous, domain)
+        review_domain_listeners(state, previous, request, checked)
     state["pending_domain"] = request
     atomic_json(path, state)
     if not request.get("registered"):
