@@ -396,6 +396,141 @@ class RetainedOperatorTests(unittest.TestCase):
                                       "--yes", "--expected-review", "review")
 
 
+class DomainRegistrationTests(unittest.TestCase):
+    site = "10000000-0000-4000-8000-000000000002"
+    artifact = "a" * 64
+    domain = "new.example.test"
+
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "runtime"
+        root.mkdir()
+        self.install = host.Installation(root)
+        self.live = base / "config/topology.json"
+        self.live.parent.mkdir(mode=0o700)
+        self.stage = self.live.with_name(".achrix-domain-" + self.site)
+        previous = {"installation_id": "fixture", "trusted_hosts": ["first.test"],
+                    "site_data_pools": [{"id": "data", "placement": "shared"}],
+                    "media_pools": [{"id": "media", "placement": "shared"}],
+                    "sites": [{"id": "first"}]}
+        host.write_json(self.live, previous)
+        self.before = host.sha(self.live)
+        private, public = base / "private", base / "publication"
+        private.mkdir(mode=0o700)
+        public.mkdir(mode=0o755)
+        previous["trusted_hosts"].append(self.domain)
+        previous["sites"].append({"id": self.site, "private_root": str(private), "publication_root": str(public),
+                                  "data_pool_id": "data", "media_pool_id": "media"})
+        self.raw = json.dumps(previous).encode()
+        self.after = hashlib.sha256(self.raw).hexdigest()
+        self.install.config = {"installation": "fixture", "topology": str(self.live),
+                               "environment": str(base / "runtime.env"), "port": 8080}
+        self.state = {"ActiveState": "active"}
+        self.enterContext(patch.object(self.install, "active", return_value=self.artifact))
+        self.enterContext(patch.object(self.install, "release", return_value=(root / "tree", {})))
+        self.enterContext(patch.object(self.install, "owned_unit", return_value=self.state))
+        self.enterContext(patch.object(self.install, "listener_matches", return_value=True))
+        self.enterContext(patch.object(self.install, "maintenance_idle"))
+        self.start = self.enterContext(patch.object(self.install, "start_owned"))
+        self.run = self.enterContext(patch.object(host.subprocess, "run", side_effect=self.command))
+
+    def command(self, argv, *, input, **options):
+        self.assertEqual(argv[0], "systemd-run")
+        self.assertIn("--pipe", argv)
+        self.assertNotIn(self.before, str(argv))
+        self.assertNotIn(self.after, str(argv))
+        if argv[-1] == "achrix:host-plan":
+            self.assertIsNone(input)
+            self.assertIn(f"ACHRIX_TOPOLOGY_FILE={self.live}", argv)
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "installation": "fixture", "build": {}, "registered_sites": [{
+                    "id": self.site, "enabled": True, "public_url": "https://new.example.test/",
+                    "management_url": "https://new.example.test/management"}]}))
+        origin = "https://" + self.domain
+        self.assertEqual(argv[argv.index("achrix:register-site"):],
+                         ["achrix:register-site", self.site, "--public-origin", origin,
+                          "--management-origin", origin, "--management-base-path", "/management",
+                          "--managed-domain"])
+        self.assertEqual(json.loads(input), {"live": str(self.live), "before": self.before, "after": self.after})
+        selected = self.live if host.sha(self.live) == self.after else self.stage
+        self.assertIn(f"ACHRIX_TOPOLOGY_FILE={selected}", argv)
+        self.assertEqual(selected.read_bytes(), self.raw)
+        self.assertEqual(selected.stat().st_mode & 0o777, 0o600)
+        if selected != self.live:
+            selected.replace(self.live)
+        return SimpleNamespace(returncode=0)
+
+    def apply(self, raw=None, artifact=None):
+        raw = self.raw if raw is None else raw
+        with self.install.locked():
+            self.install.domain_register(self.site, self.domain, artifact or self.artifact, self.before,
+                                         hashlib.sha256(raw).hexdigest(), raw)
+
+    def test_interrupted_stage_then_restart_failure_and_reentry(self):
+        self.stage.touch(mode=0o600)
+        self.stage.write_bytes(self.raw[:40])
+        self.start.side_effect = host.HostError("restart interrupted")
+        with self.assertRaisesRegex(host.HostError, "restart interrupted"):
+            self.apply()
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(host.sha(self.live), self.after)
+        self.state["ActiveState"] = "failed"
+        self.start.side_effect = None
+        self.apply()
+        self.start.assert_called_with(self.artifact, 30, restart=True)
+        self.assertEqual(self.start.call_count, 2)
+        self.assertFalse(self.stage.exists())
+
+    def test_refused_registration_leaves_slot_invisible_and_retryable(self):
+        self.run.side_effect = host.HostError("conflict")
+        with self.assertRaisesRegex(host.HostError, "conflict"):
+            self.apply()
+        self.assertEqual(host.sha(self.live), self.before)
+        self.assertEqual(host.sha(self.stage), self.after)
+        self.start.assert_not_called()
+        self.run.side_effect = self.command
+        self.apply()
+        self.assertEqual(host.sha(self.live), self.after)
+
+    def test_changed_review_or_unrelated_effect_never_reaches_registration(self):
+        with self.assertRaisesRegex(host.HostError, "artifact"):
+            self.apply(artifact="b" * 64)
+        for field, value in (("installation_id", "different"), ("trusted_hosts", [self.domain]),
+                             ("control_management_url", "https://first.test/control")):
+            with self.subTest(field=field), self.assertRaisesRegex(host.HostError, "unrelated"):
+                self.apply(json.dumps({**json.loads(self.raw), field: value}).encode())
+        self.live.write_bytes(self.live.read_bytes() + b" ")
+        with self.assertRaisesRegex(host.HostError, "topology changed"):
+            self.apply()
+        self.assertFalse(self.stage.exists())
+        self.run.assert_not_called()
+        self.start.assert_not_called()
+
+    def test_stage_must_be_a_protected_prefix_of_the_same_review(self):
+        self.stage.symlink_to(self.live)
+        with self.assertRaises(OSError):
+            self.apply()
+        self.stage.unlink()
+        self.stage.touch(mode=0o600)
+        self.stage.write_bytes(b"unrelated")
+        with self.assertRaisesRegex(host.HostError, "staging file differs"):
+            self.apply()
+        self.assertEqual(self.stage.read_bytes(), b"unrelated")
+        self.assertEqual(host.sha(self.live), self.before)
+        self.run.assert_not_called()
+
+    def test_private_operator_dispatch_uses_stdin_and_native_lock(self):
+        argv = ["host-lifecycle.py", "--root", str(self.install.root), "domain-register",
+                "--site", self.site, "--domain", self.domain, "--artifact", self.artifact]
+        review = json.dumps({"before": self.before, "after": self.after, "topology": self.raw.decode()})
+        with patch.object(sys, "argv", argv), patch.object(os, "umask"), \
+                patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(review.encode()))), \
+                patch.object(host, "Installation", return_value=self.install), patch.object(self.install, "load"):
+            host.main()
+        self.assertEqual(host.sha(self.live), self.after)
+        self.start.assert_called_once_with(self.artifact, 30, restart=True)
+
+
 class NativeRecoveryTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
