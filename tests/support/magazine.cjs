@@ -103,6 +103,11 @@ module.exports=async({call,http,draft,source,mediaProbe})=>{
     try{
       await call('media_regenerate',mediaProbe.ref)
       assert.equal((await mediaProbe.ready(mediaProbe.ref)).length,1)
+      const retained=await call('theme_preview',{collection_path:'/',allow_external:false})
+      const cards=await (await fetch(retained.url)).text()
+      const variants=Array.from(cards.matchAll(/https?:[^"\s,]+\.(?:webp|avif)/g),m=>m[0]).filter(x=>x.includes('/covers/'+mediaProbe.ref.source_id+'/'))
+      assert.ok(variants.length>0)
+      for(const link of new Set(variants))assert.equal((await fetch(link)).status,200)
       const previous=live(a.route)
       await publish({...oldest,title:'ویرایش قدیمی',expected_head:first})
       assert.equal(live(a.route),previous)

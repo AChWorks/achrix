@@ -24,8 +24,9 @@ pub(crate) async fn check(conn: &db::Connection, binding: &Binding, expected: &s
 pub(crate) async fn image(
     conn: &db::Connection,
     site: Uuid,
+    binding: &Binding,
     tail: &str,
-) -> Result<media::Representation> {
+) -> Result<(PathBuf, &'static str)> {
     let missing = || laravel::abort(404);
     let (source, file) = tail.split_once('/').ok_or_else(missing)?;
     let source = parse_id(source).map_err(|_| missing())?.to_string();
@@ -72,10 +73,35 @@ pub(crate) async fn image(
     )
     .await?;
     let set = images.remove(&reference).ok_or_else(missing)?;
-    std::iter::once(set.fallback)
+    if let Some(v) = std::iter::once(set.fallback)
         .chain(set.variants)
         .find(|v| format!("{}.{}", v.digest, v.format) == file)
-        .ok_or_else(missing)
+    {
+        return Ok((v.path, v.mime));
+    }
+    // A retained published card can outlive a responsive profile change.
+    // Only serve its exact typed artifact from the confirmed public root.
+    let (digest, format) = file.split_once('.').ok_or_else(missing)?;
+    if !theme_model::valid_digest(digest) {
+        return Err(missing());
+    }
+    let mime = match format {
+        "avif" => "image/avif",
+        "webp" => "image/webp",
+        "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        _ => return Err(missing()),
+    };
+    let route = representation_route(binding, &reference, digest, format);
+    let tree = Tree::open(root(site)?.ok_or_else(missing)?)?;
+    let active = optional_id(state(conn).await?.root_id)?.ok_or_else(missing)?;
+    if tree.active()? != Some(active) {
+        return Err(laravel::abort(410));
+    }
+    let path = tree
+        .artifact_path(active, &route, format)
+        .map_err(|_| missing())?;
+    Ok((path, mime))
 }
 
 pub(crate) async fn collection(

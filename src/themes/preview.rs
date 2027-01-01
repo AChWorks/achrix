@@ -262,13 +262,9 @@ fn bytes(data: impl Into<laravel::axum::body::Body>, mime: &str) -> Response {
     )
 }
 
-fn image_response(image: media::Representation) -> Response {
-    let response = private(
-        File::new(image.path)
-            .content_type(image.mime)
-            .into_response(),
-    );
-    if image.format == "svg" {
+fn image_response(path: std::path::PathBuf, mime: &'static str) -> Response {
+    let response = private(File::new(path).content_type(mime).into_response());
+    if mime == "image/svg+xml" {
         response.with_header("content-security-policy", crate::media::SVG_POLICY)
     } else {
         response
@@ -327,12 +323,12 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
         if let Some(key) = tail.strip_prefix("covers/") {
             let image = conn
                 .read(async |conn| {
-                    let image = batch::image(conn, site, key).await?;
+                    let image = batch::image(conn, site, &public, key).await?;
                     batch::check(conn, &public, expected).await?;
                     Ok(image)
                 })
                 .await?;
-            return Ok(image_response(image));
+            return Ok(image_response(image.0, image.1));
         }
     }
     if let Some(slot) = tail.strip_prefix("identity/") {
@@ -354,7 +350,7 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
                 media::representation(conn, site, &reference).await
             })
             .await?;
-        return Ok(image_response(image));
+        return Ok(image_response(image.path, image.mime));
     }
     let theme = conn
         .read(async |conn| store::value(conn, ticket.theme_revision.as_deref()).await)
@@ -424,7 +420,7 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
             source_revision: parse_id(source_revision)?.to_string(),
         };
         let image = media::revision_image(&actor, site, id, revision, &reference).await?;
-        return Ok(image_response(image));
+        return Ok(image_response(image.path, image.mime));
     }
     let logical = percent_encoding::percent_decode_str(tail)
         .decode_utf8()
