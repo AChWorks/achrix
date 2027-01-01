@@ -111,6 +111,7 @@ pub(crate) struct DraftDefaults {
     language: String,
     direction: super::document::Direction,
     schema_version: i32,
+    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     document: serde_json::Value,
 }
 impl Defaults {

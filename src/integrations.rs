@@ -797,6 +797,28 @@ operations! {
     draft_receipt(Lookup)->LookupResult,"draft:write",Read,"Look up a committed draft operation for this connection.";
 }
 
+// The TypeScript MCP client validates every top-level property before it
+// accepts the catalog. A boolean schema here makes even unrelated tools unusable.
+#[test]
+fn mcp_tool_properties_are_object_schemas() {
+    let direct = Bridge::tool_router();
+    let network = Network::tool_router();
+    for tool in direct
+        .map
+        .values()
+        .map(|r| &r.attr)
+        .chain(network.map.values().map(|r| &r.attr))
+    {
+        for schema in std::iter::once(&tool.input_schema).chain(tool.output_schema.iter()) {
+            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                for (field, definition) in props {
+                    assert!(definition.is_object(), "{}.{field}", tool.name);
+                }
+            }
+        }
+    }
+}
+
 async fn mcp(
     network: bool,
     request: Request,
