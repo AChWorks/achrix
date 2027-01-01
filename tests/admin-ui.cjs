@@ -1054,11 +1054,177 @@ async function enrollment(browser,locale){
   }finally{await page.close()}
 }
 
+
+async function dailyInventory(browser,locale){
+  const rtl=locale==='fa'
+  const page=await browser.newPage({viewport:{width:rtl?320:1366,height:850}})
+  page.setDefaultTimeout(5000)
+  const ids=Array.from({length:22},(_,i)=>'10000000-0000-4000-8000-'+String(i+1).padStart(12,'0'))
+  const sites=ids.map((id,i)=>({...ctx,id,enabled:i!==21,public_address:'https://blog'+i+'.test/',manage_url:management+'?site='+id}))
+  const current={...props('sites',locale),scope:'control',target_kind:'control',control_actor_key:'control',sites}
+  delete current.editorial_context
+  const group={id:'20000000-0000-4000-8000-000000000001',name:'وبلاگ News',site_ids:[ids[20],ids[21]]}
+  const early={content_id:'first',schedule_id:'early',revision_warning:null,connection_warning:null}
+  const warning={...early,content_id:'second',schedule_id:'later',publish_at:'2027-01-04T10:00:00Z',revision_warning:'revision_changed'}
+  const errors=[],observed=[],requests=[]
+  let day=1,status=200,stall=false,stale=false,detailsStatus=200,tail=20
+  const started=Promise.withResolvers(),release=Promise.withResolvers()
+  const observation=id=>({
+    site_id:id,observed_at:'2027-01-0'+day+'T20:29:00Z',available:true,publication_state:'confirmed',
+    local_day:'2027-01-0'+day,next_day_at:'2027-01-0'+day+'T20:30:00Z',publication_zone:'Asia/Tehran',
+    posted_today:day===1||id===ids[20],last_post_at:id===ids[20]?'2027-01-0'+day+'T10:00:00Z':'2027-01-01T10:00:00Z',next_schedule:id===ids[20]?early:null,
+    next_scheduled_at:id===ids[20]?'2027-01-02T20:29:30Z':null,attention:id===ids[20]?1:0,pending:0
+  })
+  function item(site){
+    const affected=site.id===ids[20],unknown=site.id===ids[19]
+    return {site_id:site.id,public_url:site.public_address,observation:unknown?null:observation(site.id),
+      statuses:unknown?['unknown']:affected?['posted','scheduled','warning','error']:[day===1?'posted':'missing'],
+      scheduled_today:unknown?null:affected,first_warning:affected?warning:null,warning_count:unknown?null:affected?1:0}
+  }
+  page.on('pageerror',error=>errors.push(error))
+  await page.clock.install({time:new Date('2027-01-01T20:29:00Z')})
+  await page.route('**/*',async route=>{
+    const req=route.request(),url=new URL(req.url()),params=url.searchParams,action=params.get('action')
+    if(Object.values(manifest).some(asset=>'/'+asset.file===url.pathname))return route.fulfill({path:'public/build'+url.pathname})
+    if(action?.startsWith('site-'))assert.equal(req.headers()['x-achrix-workspace-actor'],current.control_actor_key)
+    if(action==='site-groups')return route.fulfill({json:{groups:[group]}})
+    if(action==='site-observation'){
+      observed.push(params.get('site'))
+      if(params.get('details')==='1'&&detailsStatus!==200)return route.fulfill({status:detailsStatus,body:''})
+      return route.fulfill({json:observation(params.get('site'))})
+    }
+    if(action==='site-daily'){
+      const after=params.get('after'),selected=params.get('group_id')
+      requests.push([selected,after])
+      if(after&&status!==200)return route.fulfill({status,body:''})
+      if(selected){
+        assert.equal(selected,group.id)
+        if(stall){started.resolve();await release.promise}
+        return route.fulfill({json:{items:[item(sites[20])],next:null}})
+      }
+      if(after)assert.equal(after,ids[19])
+      if(after&&stale){
+        const expired=item(sites[20])
+        expired.observation.next_day_at='2027-01-02T20:30:00Z'
+        return route.fulfill({json:{items:[expired],next:null}})
+      }
+      return route.fulfill({json:after?{items:[item(sites[tail])],next:null}:{items:sites.slice(0,20).map(item),next:ids[19]}})
+    }
+    const initial={component:'Management',props:current,url:url.pathname+url.search,version:'test'}
+    if(req.headers()['x-inertia'])return route.fulfill({headers:{'X-Inertia':'true'},json:initial})
+    if(req.resourceType()!=='document')return route.abort()
+    return route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/${css}"><script data-page="app" type="application/json">${JSON.stringify(initial)}</script><div id="app"></div><script type="module" src="/${script}"></script>`})
+  })
+  const toggle=page.getByRole('button',{name:rtl?'بررسی امروز':'Check today',exact:true})
+  const rows=page.locator('article[data-site]'),summary=page.locator('[data-daily-summary]')
+  const select=page.locator('select[name=daily-status]'),groups=page.locator('select[name=site-group]')
+  const count=async(status,n)=>assert.ok((await select.locator('[value='+status+']').textContent()).includes('('+n.toLocaleString(locale)+')'))
+  const focus=()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  try{
+    await page.goto(management+'?view=sites')
+    await rows.nth(19).getByText(rtl?'امروز منتشر شد':'Published today',{exact:true}).waitFor()
+    assert.deepEqual(new Set(observed),new Set(ids.slice(0,20)))
+    assert.equal(requests.length,0)
+    day=2
+    await page.clock.fastForward(61000)
+    await rows.first().getByText(rtl?'امروز نوشتهٔ جدیدی منتشر نشده':'No new post today',{exact:true}).waitFor()
+    await toggle.press('Enter')
+    await summary.waitFor()
+    assert.deepEqual(requests,[[null,null],[null,ids[19]]])
+    await count('all',21)
+    await count('missing',19)
+    await count('unknown',1)
+    for(const status of ['posted','warning','scheduled','error']){
+      await select.selectOption(status)
+      assert.deepEqual(await rows.evaluateAll(rs=>rs.map(r=>r.dataset.site)),[ids[20]])
+    }
+    assert.equal(requests.length,2)
+    assert.equal(await rows.locator('[data-warning="later"]').getAttribute('href'),sites[20].manage_url+'&view=posts&content=second&schedules=later')
+    assert.equal(await rows.locator('[href*="schedules=early"]').count(),1)
+    assert.equal(await rows.locator('[href*="schedules=attention"]').count(),1)
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await rows.getByText(rtl?'پیش‌نویس تغییر کرده':'Draft changed',{exact:true}).waitFor()
+    await groups.selectOption(group.id)
+    await summary.waitFor()
+    await count('all',1)
+    assert.deepEqual(requests.at(-1),[group.id,null])
+    day=3
+    await page.clock.fastForward(86400000)
+    await rows.locator('time[datetime="2027-01-03"]').waitFor()
+    await groups.selectOption('')
+    await summary.waitFor()
+    // An obsolete response for the group must not replace a newer full scan.
+    stall=true
+    await groups.selectOption(group.id)
+    await started.promise
+    await groups.selectOption('')
+    await summary.waitFor()
+    release.resolve()
+    await count('all',21)
+    status=503
+    await focus()
+    await page.locator('.admin-main [role=alert]').filter({hasText:rtl?/بررسی کامل نشد/:/check was incomplete/}).waitFor()
+    await count('unknown',2)
+    await count('missing',19)
+    await select.selectOption('unknown')
+    assert.equal(await rows.count(),2)
+    assert.equal(await rows.locator('[data-warning]').count(),0)
+    status=200
+    await focus()
+    await select.locator('option[value=unknown]').filter({hasText:rtl?'(۱)':'(1)'}).waitFor({state:'attached'})
+    await select.selectOption('warning')
+    await rows.locator('[data-warning]').waitFor()
+    // A previously authorized schedule must stay hidden after a missing target.
+    detailsStatus=404
+    await rows.getByRole('button',{name:rtl?'جزئیات':'Details',exact:true}).click()
+    await rows.waitFor({state:'detached'})
+    await count('warning',0)
+    await count('unknown',2)
+    await select.selectOption('unknown')
+    assert.equal(await rows.locator('[data-warning]').count(),0)
+    detailsStatus=200
+    stale=true
+    await toggle.click()
+    await toggle.click()
+    await summary.waitFor()
+    await count('warning',0)
+    await count('unknown',2)
+    await count('missing',19)
+    stale=false
+    await focus()
+    await select.selectOption('warning')
+    await rows.locator('[data-warning]').waitFor()
+    // A different tab disables the warning site and activates a sibling.
+    // Unlike a failed continuation, a complete new roster replaces it.
+    sites[20].enabled=false
+    sites[21].enabled=true
+    tail=21
+    await focus()
+    await select.locator('option[value=missing]').filter({hasText:rtl?'(۲۰)':'(20)'}).waitFor({state:'attached'})
+    await count('all',21)
+    await count('unknown',1)
+    await count('warning',0)
+    await select.selectOption('missing')
+    await page.locator('article[data-site="'+ids[21]+'"]').waitFor()
+    assert.equal(await page.locator('article[data-site="'+ids[20]+'"]').count(),0)
+    status=403
+    await focus()
+    await page.getByRole('alert').filter({hasText:rtl?/نشست و مجوزهای کنترل/:/Control session/}).waitFor()
+    assert.equal(await rows.count(),0)
+    assert.deepEqual(errors,[])
+    console.log(locale,'daily publishing PASS')
+  }finally{release.resolve();await page.close()}
+}
+
 chromium.launch().then(async browser=>{
   try{
     if(process.argv.includes('--recovery'))await regressions(browser)
     else{
-      if(!process.argv.includes('--site-create'))await run(browser)
+      if(!process.argv.includes('--site-create')){
+        for(const locale of ['en','fa'])await dailyInventory(browser,locale)
+        if(process.argv.includes('--daily'))return
+        await run(browser)
+      }
       for(const locale of ['en','fa'])await enrollment(browser,locale)
     }
   }finally{await browser.close()}

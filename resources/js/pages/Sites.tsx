@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 import { Link, router } from '@inertiajs/react'
 import { ChevronDown, ChevronRight, Plus, RefreshCw } from 'lucide-react'
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useState } from 'react'
 import { Empty, ReviewDialog, Section, Status, inputClass, primary, secondary } from '../components/admin'
 import { siteTime } from '../components/schedule-status'
 import { AddSite, controlPost } from './AddSite'
+import { AccessLost, dailyStatuses, endpoint, read, useDaily, useInventoryRefresh, useReadings, type Daily, type DailyStatus, type Reading } from './site-readings'
 import type { Translate } from '../language'
 
 const Reuse=lazy(()=>import("./SiteReuse"))
@@ -15,79 +16,16 @@ type Props = {
   address:string; csrf:string; locale:string; sites?:Site[]
   scope:string; control_actor_key?:string; actor?:{id:string; grants:{administrator:boolean}}
 }
-type NextSchedule = {
-  content_id:string; schedule_id:string
-  revision_warning:string|null; connection_warning:string|null
-}
-type Observation = {
-  site_id:string; observed_at:string; available:boolean
-  publication_state:'confirmed'|'unpublished'|'recovery'|'unknown'
-  next_scheduled_at:string|null; publication_zone:string; next_schedule:NextSchedule|null
-  last_post_at:string|null; last_post_on:string|null; posted_today:boolean|null
-  last_publication:string|null; pending:number|null; attention:number|null
-  details:{theme:string|null; build:string; media_bytes:string|null; connections:number|null; backup:string|null; tls:string|null}|null
-}
-type Reading = {generation:number; value?:Observation; failed?:boolean}
-
-function endpoint(base:string, action:string, params:Record<string,string>={}) {
-  const url=new URL(base)
-  url.search=new URLSearchParams({action,...params}).toString()
-  return url
+function postUrl(site:Site,item:{content_id:string;schedule_id:string}){
+  const post=new URL(site.manage_url,window.location.href)
+  post.searchParams.set('view','posts')
+  post.searchParams.set('content',item.content_id)
+  post.searchParams.set('schedules',item.schedule_id)
+  return post.href
 }
 
-class AccessLost extends Error {}
-
-async function read<T>(url:URL,signal:AbortSignal):Promise<T> {
-  const response=await fetch(url,{signal,headers:{Accept:'application/json'},redirect:'error',cache:'no-store'})
-  if([401,403,404].includes(response.status))throw new AccessLost()
-  if(!response.ok)throw new Error('inventory_read')
-  return response.json()
-}
-
-// Keep ordinary Control navigation independent of tenant availability. Only
-// observe the visible page, prioritizing a newly opened row over other reads.
-function useReadings(base:string,visible:Site[],open:string,generation:number) {
-  const key=visible.filter(s=>s.enabled).map(s=>s.id).join(',')
-  const cache=useRef(new Map<string,Reading>())
-  const [rows,setRows]=useState(cache.current)
-  useEffect(()=>{
-    const controller=new AbortController()
-    const {signal}=controller
-    const ids=key ? key.split(',') : []
-    const next=new Map<string,Reading>()
-    const queue:string[]=[]
-    for(const id of ids){
-      const old=cache.current.get(id)
-      if(old)next.set(id,old)
-      if(old?.generation===generation && (id!==open || old.value?.details))continue
-      if(id===open)queue.unshift(id)
-      else queue.push(id)
-    }
-    cache.current=next
-    setRows(new Map(next))
-    async function worker() {
-      while(queue.length && !signal.aborted){
-        const site=queue.shift()!
-        try{
-          const value=await read<Observation>(endpoint(base,'site-observation',{site,details:site===open?'1':'0'}),signal)
-          if(signal.aborted)return
-          if(value.site_id!==site)throw new Error('inventory_target')
-          next.set(site,{generation,value})
-        }catch(error){
-          if(signal.aborted)return
-          next.set(site,{generation,value:error instanceof AccessLost?undefined:next.get(site)?.value,failed:true})
-        }
-        setRows(new Map(next))
-      }
-    }
-    for(let i=0;i<3;i++)void worker()
-    return ()=>controller.abort()
-  },[base,key,open,generation])
-  return rows
-}
-
-function SiteFacts({site,reading,locale,t,expanded,generation}:{
-  site:Site;
+function SiteFacts({site,reading,locale,t,expanded,generation,daily,detailsReading}:{
+  site:Site; daily?:Daily; detailsReading?:Reading
   reading?:Reading; locale:string; t:Translate; expanded:boolean; generation:number
 }) {
   const value=reading?.value
@@ -97,15 +35,11 @@ function SiteFacts({site,reading,locale,t,expanded,generation}:{
   const errors=new URL(site.manage_url,window.location.href)
   errors.searchParams.set('view','posts')
   errors.searchParams.set('schedules','attention')
-  const next=value.next_schedule
-  const post=new URL(site.manage_url,window.location.href)
-  post.searchParams.set('view','posts')
-  if(next){
-    post.searchParams.set('content',next.content_id)
-    post.searchParams.set('schedules',next.schedule_id)
-  }
+  const stale=reading.failed||reading.generation!==generation
+  const next=!stale&&value.next_schedule
+  const warning=daily?.first_warning
   const latest=value.last_post_at&&siteTime(value.last_post_at,value.publication_zone)
-  const details=value.details
+  const details=daily?detailsReading?.value?.details:value.details
   const count=(n:number|null)=>n==null?unavailable:n.toLocaleString(locale)
   const timestamp=(s:string)=><time dateTime={s}>{new Date(s).toLocaleString(locale,{dateStyle:'medium',timeStyle:'short'})}</time>
   const fields=[
@@ -121,18 +55,18 @@ function SiteFacts({site,reading,locale,t,expanded,generation}:{
       <div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="admin-muted">{t('inventory_latest_post')}</span>
-          {value.posted_today!=null&&value.last_post_at&&<Status tone={value.posted_today?'success':'neutral'}>
+          {!stale&&value.posted_today!=null&&value.last_post_at&&<Status tone={value.posted_today?'success':'neutral'}>
             {t(value.posted_today?'inventory_post_today':'inventory_no_post_today')}
           </Status>}
         </div>
         {value.last_post_at?<time dir="ltr" dateTime={value.last_post_at}>{latest}</time>:
-          value.posted_today===false?t('inventory_no_live_post'):unavailable}
-        {value.last_post_at&&value.posted_today==null&&<p className="admin-muted text-xs">{t('inventory_today_unknown')}</p>}
+          !stale&&value.posted_today===false?t('inventory_no_live_post'):unavailable}
+        {value.last_post_at&&(stale||value.posted_today==null)&&<p className="admin-muted text-xs">{t('inventory_today_unknown')}</p>}
       </div>
       <div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="admin-muted">{t('inventory_next_schedule')}</span>
-          {next&&<Link className="admin-text-link" href={post.href}>{t('inventory_review_post')}</Link>}
+          {next&&<Link className="admin-text-link" href={postUrl(site,next)}>{t('inventory_review_post')}</Link>}
         </div>
         {value.next_scheduled_at?<time dir="ltr" dateTime={value.next_scheduled_at}>{siteTime(value.next_scheduled_at,value.publication_zone)}</time>:t('inventory_no_schedule')}
         {value.next_scheduled_at&&!next&&<p className="admin-muted text-xs">{t('inventory_schedule_unknown')}</p>}
@@ -145,10 +79,18 @@ function SiteFacts({site,reading,locale,t,expanded,generation}:{
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
       <span><span className="admin-muted">{t('inventory_last')}</span> {value.last_publication?<time dir="ltr" dateTime={value.last_publication}>{siteTime(value.last_publication,value.publication_zone)}</time>:value.publication_state==='unpublished'?t('not_published'):unavailable}</span>
       <span><span className="admin-muted">{t('inventory_pending')}</span> {count(value.pending)}</span>
-      {value.attention?<Link className="admin-text-link" href={errors.href}>
+      {!stale&&value.attention?<Link className="admin-text-link" href={errors.href}>
         <Status tone="warning">{t('inventory_attention')} {count(value.attention)}</Status>
       </Link>:<Status>{t('inventory_attention')} {count(value.attention)}</Status>}
     </div>
+    {warning&&<div className="flex flex-wrap items-center gap-2">
+      <Link className="admin-text-link" data-warning={warning.schedule_id} href={postUrl(site,warning)}>
+        {t('inventory_review_warning')}
+      </Link>
+      <time dir="ltr" dateTime={warning.publish_at}>{siteTime(warning.publish_at,value.publication_zone)}</time>
+      {warning.schedule_id!==value.next_schedule?.schedule_id&&[warning.revision_warning,warning.connection_warning].map(code=>code&&
+        <Status key={code} tone="warning">{t('inventory_'+code)}</Status>)}
+    </div>}
     {value.available&&(value.publication_state==='recovery'||value.publication_state==='unknown')&&
       <Status tone="warning">{t('overview_publication_'+value.publication_state)}</Status>}
     {expanded && (details?<dl className="grid gap-3 rounded-lg bg-slate-50 p-3 sm:grid-cols-2 xl:grid-cols-3">
@@ -160,13 +102,36 @@ function SiteFacts({site,reading,locale,t,expanded,generation}:{
         <dt className="admin-muted text-xs">{t(key)}</dt>
         <dd className="mt-1"><bdi>{v??unavailable}</bdi></dd>
       </div>)}
-    </dl>:<p className="admin-muted">{reading.failed?unavailable:loading}</p>)}
+    </dl>:<p className="admin-muted">{(daily?detailsReading:reading)?.failed?unavailable:loading}</p>)}
     <p className="admin-muted text-xs">{t('inventory_observed')} {timestamp(value.observed_at)}
       {reading.generation!==generation?' · '+loading:null}
     </p>
     {reading.failed?<p role="alert" className="text-sm text-amber-900">{t('operations_refresh_failed')}</p>:
       !value.available&&<p className="text-sm text-amber-900">{t('inventory_partial')}</p>}
   </div>
+}
+
+function DailyFacts({site,item,details,expanded,generation,locale,t}:{
+  site:Site; item?:Daily; details?:Reading; expanded:boolean; generation:number; locale:string; t:Translate
+}){
+  const value=item?.observation
+  if(!item||!value)return <>
+    <p className="admin-muted text-sm">{t('inventory_daily_unknown')}</p>
+    {expanded&&<SiteFacts site={site} reading={details} expanded generation={generation} locale={locale} t={t}/>}
+  </>
+  return <>
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <time dir="ltr" className="admin-muted" dateTime={value.local_day}>{value.local_day} · {value.publication_zone}</time>
+      {item.statuses.includes('scheduled')&&<Status tone="success">{t('inventory_daily_scheduled')}</Status>}
+      {item.statuses.includes('missing')&&<Status>{t('inventory_daily_missing')}</Status>}
+      {item.statuses.includes('warning')&&<Status tone="warning">
+        {t('inventory_daily_warning')} {item.warning_count?.toLocaleString(locale)}
+      </Status>}
+      {item.statuses.includes('unknown')&&<Status tone="warning">{t('inventory_daily_unknown')}</Status>}
+    </div>
+    <SiteFacts site={site} daily={item} reading={{generation,value}} detailsReading={details}
+      expanded={expanded} generation={generation} locale={locale} t={t}/>
+  </>
 }
 
 function fold(value:string) {
@@ -312,9 +277,10 @@ function Availability({site,p,t,close}:{site:Site;p:Props;t:Translate;close:(ref
   </ReviewDialog>
 }
 
+type DailyFilter=''|'all'|DailyStatus
 const pageSize=20
 // Volatile navigation state only. Never persist an inventory or its observations.
-let lastList:{owner:string;group:string;query:string;filter:string;sort:string;page:number;open:string}|undefined
+let lastList:{owner:string;group:string;query:string;filter:string;sort:string;page:number;open:string;daily:DailyFilter}|undefined
 export function clearSiteList(){lastList=undefined}
 export function overviewUrl(site:Site){
   const url=new URL(site.manage_url,window.location.href)
@@ -323,6 +289,11 @@ export function overviewUrl(site:Site){
 }
 
 export default function Sites({p,t}:{p:Props;t:Translate}) {
+  const owner=JSON.stringify([p.address,p.control_actor_key,p.actor?.id])
+  return <Inventory key={owner} owner={owner} p={p} t={t}/>
+}
+
+function Inventory({p,t,owner}:{p:Props;t:Translate;owner:string}) {
   const [failed,setFailed]=useState('')
   const [changing,setChanging]=useState<Site>()
   const [added,setAdded]=useState('')
@@ -332,9 +303,8 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
   const target=active.find(s=>s.id===destination)
   const created=added&&active.find(s=>s.public_address===added)
   const [groups,setGroups]=useState<Group[]>([])
-  const [groupStatus,setGroupStatus]=useState<'loading'|'failed'|'ready'>('loading')
+  const [groupRead,setGroupRead]=useState<{generation:number;status:'failed'|'ready'}>()
   const [editor,setEditor]=useState<Group|null>()
-  const owner=JSON.stringify([p.address,p.control_actor_key,p.actor?.id])
   const initial=lastList?.owner===owner?lastList:undefined
   const [group,setGroup]=useState(initial?.group??'')
   const [query,setQuery]=useState(initial?.query??'')
@@ -342,37 +312,48 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
   const [sort,setSort]=useState(initial?.sort??'public')
   const [page,setPage]=useState(initial?.page??0)
   const [open,setOpen]=useState(initial?.open??'')
+  const [daily,setDaily]=useState<DailyFilter>(initial?.daily??'')
   useEffect(()=>{
-    lastList={owner,group,query,filter,sort,page,open}
-  },[owner,group,query,filter,sort,page,open])
+    lastList={owner,group,query,filter,sort,page,open,daily}
+  },[owner,group,query,filter,sort,page,open,daily])
   const [generation,refresh]=useState(0)
   const [refreshing,setRefreshing]=useState(false)
   const [denied,setDenied]=useState(false)
+  const deny=useCallback(()=>{clearSiteList();setDenied(true)},[])
+  const recheck=useCallback(()=>refresh(n=>n+1),[])
   function reload(){
     setRefreshing(true)
     setFailed('')
     const fail=()=>{setFailed('operations_refresh_failed');return false}
     router.reload({
-      onSuccess:()=>{setDenied(false);refresh(n=>n+1)},
+      onSuccess:recheck,
       onHttpException:({status})=>{
-        if([401,403,404].includes(status))setDenied(true)
+        if([401,403,404,419].includes(status))deny()
         return fail()
       },
       onError:fail,onNetworkError:fail,onFinish:()=>setRefreshing(false),
     })
   }
 
+  const groupStatus=groupRead?.generation===generation?groupRead.status:'loading'
+  const updateGroups=useEffectEvent((next:Group[])=>{
+    setGroups(next)
+    if(group&&!next.some(g=>g.id===group)){setGroup('');setDaily('')}
+    setGroupRead({generation,status:'ready'})
+  })
   useEffect(()=>{
+    if(denied)return
     const controller=new AbortController()
-    setGroupStatus('loading')
-    read<{groups:Group[]}>(endpoint(p.address,'site-groups'),controller.signal).then(data=>{
+    read<{groups:Group[]}>(endpoint(p.address,'site-groups'),controller.signal,p.control_actor_key).then(data=>{
       if(controller.signal.aborted)return
-      setGroups(data.groups)
-      setGroup(current=>current && !data.groups.some(g=>g.id===current)?'':current)
-      setGroupStatus('ready')
-    }).catch(()=>{if(!controller.signal.aborted)setGroupStatus('failed')})
+      updateGroups(data.groups)
+    }).catch(error=>{
+      if(controller.signal.aborted)return
+      if(error instanceof AccessLost&&error.status!==404)deny()
+      else setGroupRead({generation,status:'failed'})
+    })
     return ()=>controller.abort()
-  },[p.address,generation])
+  },[p.address,p.control_actor_key,generation,denied,deny])
 
   const membership=useMemo(()=>{
     const map=new Map<string,Group[]>()
@@ -383,10 +364,14 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
     return map
   },[groups])
   const selected=groups.find(g=>g.id===group)
+  const targets=useMemo(()=>group?active.filter(s=>membership.get(s.id)?.some(g=>g.id===group)):active,[active,membership,group])
+  const ready=groupStatus==='ready'&&!refreshing
+  const {result,withdraw}=useDaily(p.address,p.control_actor_key,!!daily&&!denied&&!refreshing&&(!group||ready),group,targets,generation,deny,reload)
   const list=useMemo(()=>{
     const term=fold(query)
-    const sites=(denied?[]:p.sites??[]).filter(s=>{
-      if(filter && s.enabled!==(filter==='active'))return false
+    const sites=(denied?[]:daily?targets:p.sites??[]).filter(s=>{
+      if(daily&&result?.members&&!result.members.has(s.id))return false
+      if(!daily&&filter&&s.enabled!==(filter==='active'))return false
       const labels=membership.get(s.id)??[]
       if(group&&!labels.some(g=>g.id===group))return false
       return !term||matches(s,term)||labels.some(g=>fold(g.name).includes(term))
@@ -395,14 +380,19 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
     if(sort==='management')sites.sort((a,b)=>a.management_address.localeCompare(b.management_address))
     if(sort==='reverse')sites.reverse()
     return sites
-  },[denied,p.sites,query,membership,group,filter,sort])
-  const lastPage=Math.max(0,Math.ceil(list.length/pageSize)-1)
+  },[denied,daily,p.sites,targets,query,membership,group,filter,sort,result?.members])
+  function statuses(site:Site):DailyStatus[]{
+    return result?.rows.get(site.id)?.statuses??['unknown']
+  }
+  const matchesStatus=(status:DailyFilter)=>!status||status==='all'?list:list.filter(site=>statuses(site).includes(status))
+  const filtered=daily&&!result?[]:matchesStatus(daily)
+  const lastPage=Math.max(0,Math.ceil(filtered.length/pageSize)-1)
   const current=Math.min(page,lastPage)
-  const visible=list.slice(current*pageSize,(current+1)*pageSize)
-  const rows=useReadings(p.address,visible,open,generation)
+  const visible=filtered.slice(current*pageSize,(current+1)*pageSize)
+  const rows=useReadings(p.address,p.control_actor_key,daily?visible.filter(s=>s.id===open):visible,open,generation,deny,withdraw)
+  useInventoryRefresh(rows,result,generation,recheck)
   function resetPage(){setPage(0);setOpen('')}
-  if(denied)return <p role="alert" className="admin-notice admin-notice-warning">{t('nav_unavailable')}</p>
-  const ready=groupStatus==='ready'&&!refreshing
+  if(denied)return <p role="alert" className="admin-notice admin-notice-warning">{t('inventory_permission')}</p>
   return <>
     {changing&&<Availability site={changing} p={p} t={t} close={refresh=>{
       setChanging(undefined)
@@ -414,6 +404,8 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
     {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t(failed)}</p>}
     <Section title={t('sites')} action={<div className="admin-actions">
       <button type="button" className={secondary} disabled={refreshing} onClick={reload}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button>
+      <button type="button" className={daily?primary:secondary} data-daily aria-pressed={!!daily}
+        onClick={()=>{resetPage();setDaily(daily?'':'all')}}>{t('inventory_daily')}</button>
       {selected&&<button type="button" className={secondary} disabled={!ready} onClick={()=>setEditor(selected)}>{t('inventory_edit')}</button>}
       <button type="button" className={secondary} disabled={!ready} onClick={()=>setEditor(null)}><Plus size={16} aria-hidden="true"/>{t('inventory_add')}</button>
       {p.scope==='control'&&p.actor?.grants.administrator&&<AddSite address={p.address} actor={p.actor.id} csrf={p.csrf} t={t}
@@ -422,11 +414,11 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
       {added&&<p role="status" className="admin-notice admin-notice-info [overflow-wrap:anywhere]"><bdi dir="ltr">{added}</bdi> · {t('site_added')} {reuse&&created&&<button type="button" className={secondary} onClick={()=>setDestination(created.id)}>{t('reuse_site')}</button>}</p>}
       <div className="grid gap-3 border-b border-slate-200 p-4 sm:grid-cols-2 xl:grid-cols-4">
         <label className="min-w-0">{t('inventory_search')}<input type="search" className={inputClass} dir="auto" value={query} onChange={e=>{resetPage();setQuery(e.target.value)}}/></label>
-        <label className="min-w-0">{t('inventory_group')}<select className={inputClass} value={group} onChange={e=>{resetPage();setGroup(e.target.value)}}>
+        <label className="min-w-0">{t('inventory_group')}<select className={inputClass} name="site-group" value={group} onChange={e=>{resetPage();setGroup(e.target.value)}}>
           <option value="">{t('inventory_all_groups')}</option>
           {groups.map(g=><option key={g.id} value={g.id} dir="auto">{g.name}</option>)}
         </select></label>
-        <label className="min-w-0">{t('inventory_status')}<select className={inputClass} value={filter} onChange={e=>{resetPage();setFilter(e.target.value)}}>
+        <label className="min-w-0">{t('inventory_status')}<select className={inputClass} disabled={!!daily} value={daily?'active':filter} onChange={e=>{resetPage();setFilter(e.target.value)}}>
           <option value="">{t('inventory_all')}</option>
           <option value="active">{t('active')}</option>
           <option value="disabled">{t('disabled')}</option>
@@ -438,8 +430,23 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
           <option value="status">{t('inventory_active_first')}</option>
         </select></label>
       </div>
+      {daily&&<div className="flex flex-wrap items-center gap-3 border-b border-slate-200 p-4">
+        <label className="min-w-0 grow basis-60">{t('inventory_daily_filter')}
+          <select name="daily-status" className={inputClass} value={daily} onChange={e=>{resetPage();setDaily(e.target.value as DailyFilter)}}>
+            {(['all',...dailyStatuses] as const).map(status=><option key={status} value={status}>
+              {t('inventory_daily_'+status)}{result?' ('+matchesStatus(status).length.toLocaleString(p.locale)+')':''}
+            </option>)}
+          </select>
+        </label>
+        <div className="min-w-0 grow basis-72 space-y-1 text-sm">
+          <p className="admin-muted">{t('inventory_daily_help')}</p>
+          {result?<p role="status" data-daily-summary>{t('inventory_daily_summary',{count:filtered.length,total:list.length,unknown:matchesStatus('unknown').length})}</p>:
+            !(group&&groupStatus==='failed')&&<p role="status">{t('operations_refreshing')}</p>}
+          {result?.partial&&<p role="alert" className="text-amber-900">{t('inventory_daily_partial')}</p>}
+        </div>
+      </div>}
       {groupStatus==='failed'&&<p role="alert" className="admin-notice admin-notice-warning">{t('inventory_groups_failed')}</p>}
-      {!visible.length?<Empty>{t(p.sites?.length?'inventory_no_match':'no_sites')}</Empty>:
+      {daily&&!result?null:!visible.length?<Empty>{t(p.sites?.length?'inventory_no_match':'no_sites')}</Empty>:
       <div className="divide-y divide-slate-200 px-4">
         {visible.map(site=><article key={site.id} data-site={site.id} className="space-y-3 py-4">
           <div className="flex flex-wrap items-center gap-3">
@@ -473,7 +480,9 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
               </>}
             </div>
           </div>
-          {site.enabled&&<SiteFacts site={site} reading={rows.get(site.id)} expanded={open===site.id} generation={generation} locale={p.locale} t={t}/>}
+          {site.enabled&&(result?<DailyFacts site={site} item={result.rows.get(site.id)} details={rows.get(site.id)}
+            expanded={open===site.id} generation={generation} locale={p.locale} t={t}/>:
+            <SiteFacts site={site} reading={rows.get(site.id)} expanded={open===site.id} generation={generation} locale={p.locale} t={t}/>)}
         </article>)}
       </div>}
       {lastPage>0&&<div className="admin-actions justify-between border-t border-slate-200 p-4">
@@ -484,7 +493,8 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
     </Section>
     {editor!==undefined&&<GroupEditor original={editor} p={p} t={t} close={()=>setEditor(undefined)} done={next=>{
       setGroups(next)
-      if(!next.some(g=>g.id===group))setGroup('')
+      if(group&&!next.some(g=>g.id===group)){setGroup('');setDaily('')}
+      if(groupStatus==='loading')recheck()
       setEditor(undefined)
     }}/>}
   </>
