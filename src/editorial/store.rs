@@ -359,7 +359,12 @@ async fn save_inner(
                 LEFT JOIN media_sources s ON s.media_id=wanted."mediaId" AND s.id=wanted."sourceRevision"
                 LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE}"#).select_one_as().await?.ok_or_else(||Error::msg("Missing Media reference admission"))?;
             if !admission.all_retained {
-                accounts::authorize_site(actor,site,actor.draft_media_access()).await?;
+                // A manager may attach a source it just prepared, even without
+                // consent to browse the private library.
+                if let Err(e) = accounts::authorize_site(actor,site,SiteCapability::SelectMedia).await {
+                    if e.status().as_u16()!=403 { return Err(e); }
+                    accounts::authorize_site(actor,site,SiteCapability::ManageMedia).await?;
+                }
             }
             if !admission.all_ready {return Err(invalid("media_representation_unavailable"));}
         }

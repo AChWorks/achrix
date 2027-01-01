@@ -73,25 +73,6 @@ pub struct Principal {
 }
 
 impl Principal {
-    // The picker grant applies only to interactive sessions. Delegated calls
-    // still require their existing media:read / media:manage scopes and the
-    // current administrator grant, even after a demotion.
-    pub(crate) fn ready_media_access(&self) -> super::SiteCapability {
-        if self.delegation.is_some() {
-            super::SiteCapability::ReadMedia
-        } else {
-            super::SiteCapability::SelectMedia
-        }
-    }
-
-    pub(crate) fn draft_media_access(&self) -> super::SiteCapability {
-        if self.delegation.is_some() {
-            super::SiteCapability::ManageMedia
-        } else {
-            super::SiteCapability::SelectMedia
-        }
-    }
-
     pub(super) fn creation_id(&self) -> &str {
         &self.account.creation_id
     }

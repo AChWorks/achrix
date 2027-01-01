@@ -134,6 +134,9 @@ async function test(browser,network){
   const mcp=await connect('mcp',false)
   console.log('PASS: discovery, login continuation, consent and PKCE over TLS')
   const spec=await get(prefix+'/api/openapi.json')
+  const descriptions=spec.components.securitySchemes.oauth.flows.authorizationCode.scopes
+  assert.match(descriptions['settings:manage'],/session lifetimes and image optimization settings/)
+  assert.match(descriptions['media:read'],/Administrators can also read private originals/)
   const paths=Object.fromEntries(Object.entries(spec.paths).map(([path,value])=>[value.post.operationId,path]))
   let site_id,previewUrl,revision,themeId,single
   assert.deepEqual(Object.keys(spec.components.securitySchemes.oauth.flows.authorizationCode.scopes).sort(),full.split(' ').sort())
@@ -481,6 +484,9 @@ async function test(browser,network){
     const token=await connect('api',false,scope)
     const grants=await (await request('connection_capabilities',{},token)).json()
     assert.deepEqual([...grants.scopes].sort(),scope.split(' ').sort())
+    assert.deepEqual([...grants.operations].sort(),Object.values(spec.paths).map(p=>p.post)
+      .filter(op=>op.security.some(rule=>rule.oauth.every(s=>scope.split(' ').includes(s))))
+      .map(op=>op.operationId).sort())
     assert.equal(grants.operations.includes('content_open'),scope.includes('content:read'))
     assert.equal(grants.operations.includes('theme_publish'),scope==='theme:publish')
     assert.equal(grants.operations.includes('content_lock'),false)
@@ -496,6 +502,7 @@ async function test(browser,network){
     await check('content:read','content_list',{kind:'post'})
     assert.equal(grants.operations.includes('bulk_content'),scope==='content:read draft:write')
     assert.equal((await probe('bulk_content',{action:'duplicate',items:[]})).status,scope==='content:read draft:write'?200:403)
+    await check('draft:write','draft_defaults',{})
     await check('draft:write','draft_receipt',{operation_id:randomUUID()})
     await check('media:manage','media_list')
     await check('settings:manage','media_profile')
@@ -554,7 +561,7 @@ async function test(browser,network){
       await require('./site_reuse.cjs')({...scoped,...sites,mcpClient})
       await require('./site_availability.cjs')({...scoped,...sites,mcpClient,request})
     }finally{await client.close()}
-  }else await require('./p3_admin.cjs').associate({page,base,button,connect,request})
+  }else await require('./p3_admin.cjs').associate({page,base,button,connect,request,mcpClient})
   await context.close()
   console.log('PASS: narrowed scopes, independent grants, preview and usage authorization')
 }

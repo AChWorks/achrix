@@ -18,6 +18,8 @@ pub(crate) struct Overview {
     content: Option<Option<Inventory>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     publication: Option<Option<Publication>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_schedules: Option<std::collections::BTreeMap<String, crate::schedule::PostStatus>>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -53,20 +55,8 @@ pub(super) async fn view(
     site: Uuid,
     mut page: laravel::inertia::Page,
 ) -> Result<laravel::inertia::Page> {
-    let overview = projection(actor, site, true).await?;
-    // Keep schedule details in the authorized panel, outside delegated overview responses.
-    if actor.grants().administrator
-        && let Some(Some(inventory)) = &overview.content
-        && inventory
-            .recent
-            .iter()
-            .any(|row| row.kind == content::Kind::Post.as_str())
-        && let Some(schedules) = observation(
-            site,
-            "recent schedules",
-            crate::schedule::post_statuses(actor, site, &inventory.recent).await,
-        )?
-    {
+    let mut overview = projection(actor, site, true, actor.grants().administrator).await?;
+    if let Some(schedules) = overview.post_schedules.take() {
         page = page.with("post_schedules", schedules);
     }
     Ok(page.with("overview", overview))
@@ -75,6 +65,7 @@ pub(super) async fn projection(
     actor: &Principal,
     site: Uuid,
     include_publication: bool,
+    include_schedules: bool,
 ) -> Result<Overview> {
     let grants = actor.grants();
     let content = if grants.can_read() {
@@ -117,7 +108,23 @@ pub(super) async fn projection(
     } else {
         None
     };
+    let post_schedules = if include_schedules
+        && let Some(Some(inventory)) = &content
+        && inventory
+            .recent
+            .iter()
+            .any(|row| row.kind == content::Kind::Post.as_str())
+    {
+        observation(
+            site,
+            "recent schedules",
+            crate::schedule::post_statuses(actor, site, &inventory.recent).await,
+        )?
+    } else {
+        None
+    };
     Ok(Overview {
+        post_schedules,
         content,
         publication,
     })

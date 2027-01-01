@@ -130,7 +130,7 @@ impl Image {
             source_revision: self.source_id,
         };
         let image = store::library_image(actor, site, &reference).await?;
-        Download::deliver(actor, site, SiteCapability::ReadMedia, move || {
+        Download::deliver(actor, site, SiteCapability::SelectMedia, move || {
             Download::image(&reference.source_revision, image)
         })
         .await

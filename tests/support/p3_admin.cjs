@@ -132,7 +132,8 @@ module.exports.narrow=async({request,argsFor,network,token,scope})=>{
   }
 }
 
-module.exports.associate=async({page,base,button,connect,request})=>{
+module.exports.associate=async({page,base,button,connect,request,mcpClient})=>{
+  const operator=await connect('api',false,'accounts:manage')
   await page.goto(base)
   await button('Sign out').click()
   const login=async(user,type)=>{
@@ -153,6 +154,7 @@ module.exports.associate=async({page,base,button,connect,request})=>{
   assert.equal((await request('accounts_list',{},limited.access_token)).status,403)
   assert.equal((await request('theme_view',{},limited.access_token)).status,403)
   console.log('PASS: Full access for a local reader omits administrative and Theme permissions')
+  await comparePermissions({page,base,connect,request,mcpClient,operator,account_id:self.id})
   const input={current_password:local.password,shared_login:shared.login,shared_password:shared.password,confirmed:true}
   assert.equal((await request('profile_associate',input,manage)).status,403)
   const token=await connect('api',false,'profile:associate')
@@ -165,5 +167,89 @@ module.exports.associate=async({page,base,button,connect,request})=>{
   assert.equal((await list()).status,401)
   await page.goto(base)
   await login(shared,'shared')
+  const sharedToken=await connect('api',false,'full',false,null,'content:read profile:manage connections:own')
+  assert.ok(!(await (await request('connection_capabilities',{},sharedToken)).json()).operations.includes('profile_associate'))
+  assert.equal((await request('content_list',{kind:'post'},sharedToken)).status,200)
   console.log('PASS: grant loss, two-password association, invalidated connections and shared sign-in')
+}
+
+// Change one real account through a separate administrator's connection.
+// Compare the panel and both transports on the same membership at each step.
+async function comparePermissions({page,base,connect,request,mcpClient,operator,account_id}){
+  const set=async grants=>{
+    assert.equal((await request('accounts_set_grants',{account_id,grants},operator)).status,200)
+  }
+  const check=async (token,client,name,input,allowed)=>{
+    const response=await request(name,input,token)
+    assert.equal(response.status,allowed?200:403,name)
+    const result=await client.callTool({name,arguments:input})
+    assert.equal(!result.isError,allowed,name)
+    if(!allowed)return
+    const data=await response.json()
+    assert.deepEqual(result.structuredContent,data,name)
+    return data
+  }
+  for(let bits=0;bits<16;bits++){
+    const grants={administrator:false,content_read:!!(bits&1),draft_edit:!!(bits&2),theme_author:!!(bits&4),media_select:!!(bits&8)}
+    await set(grants)
+    await page.goto(base)
+    const ctx=await page.evaluate(()=>{
+      const {props}=JSON.parse(document.querySelector('script[type="application/json"]')?.textContent||document.querySelector('#app').dataset.page)
+      return props.editorial_context
+    })
+    assert.deepEqual([ctx.can_read,ctx.can_edit,ctx.can_theme,ctx.can_select_media,ctx.can_media,ctx.can_publish],
+      [grants.content_read,grants.draft_edit,grants.theme_author,grants.media_select,false,false])
+    const expected=[ctx.can_read&&'content:read',ctx.can_edit&&'draft:write',ctx.can_theme&&'theme:author',
+      ctx.can_edit&&'locks:manage',ctx.can_select_media&&'media:read',ctx.can_theme&&'theme:archive',
+      'profile:manage','profile:associate','connections:own'].filter(Boolean).join(' ')
+    const full=channel=>connect(channel,false,'full',false,null,expected)
+    const token=await full('api')
+    const client=await mcpClient(await full('mcp'))
+    try{
+      const caps=await check(token,client,'connection_capabilities',{},true)
+      const has=name=>caps.operations.includes(name)
+      assert.equal(has('media_original'),false)
+      assert.equal(has('media_ready_list'),ctx.can_select_media)
+      assert.equal(has('draft_save'),ctx.can_edit)
+      assert.equal(has('content_open'),ctx.can_read)
+      assert.equal(has('theme_view'),ctx.can_theme)
+      assert.equal(has('content_publish'),false)
+      assert.equal(has('accounts_list'),false)
+      await check(token,client,'content_list',{kind:'post',size:1},ctx.can_read)
+      await check(token,client,'theme_view',{},ctx.can_theme)
+      const defaults=await check(token,client,'draft_defaults',{},ctx.can_edit)
+      const ready=await check(token,client,'media_ready_list',{size:1},ctx.can_select_media)
+      if(!ready)continue
+      const {media_id,source_id}=ready.items[0]
+      const source={media_id,source_id}
+      await check(token,client,'media_original',source,false)
+      await check(token,client,'media_image',source,true)
+      if(bits!==10)continue
+      const ref={mediaId:media_id,sourceRevision:source_id,alt:'نمونه'}
+      const make=()=>({draft:{...defaults,kind:'post',title:'تصویر',description:'',route:'/writer-'+randomUUID(),
+        content_id:randomUUID(),expected_head:null,operation_id:randomUUID(),
+        document:{type:'doc',attrs:{featuredImage:ref,seo:{socialImage:ref}},content:[{type:'mediaReference',attrs:ref}]}}})
+      const input=make()
+      const saved=await request('draft_save',input,token)
+      assert.equal(saved.status,200)
+      const {receipt}=await saved.json()
+      const write=await client.callTool({name:'draft_save',arguments:make()})
+      assert.equal(write.structuredContent?.status,'saved')
+      // The read consent explicitly covers originals for administrators.
+      // Changing the account never adds unrelated scopes to the same bearer.
+      await set({...grants,administrator:true})
+      await check(token,client,'media_original',source,true)
+      await check(token,client,'accounts_list',{},false)
+      await set({...grants,media_select:false})
+      await check(token,client,'media_original',source,false)
+      await check(token,client,'media_ready_list',{},false)
+      await check(token,client,'media_image',source,false)
+      await check(token,client,'draft_save',make(),false)
+      const edit={...input.draft,expected_head:receipt.revision_id,operation_id:randomUUID(),title:'ویرایش'}
+      assert.equal((await request('draft_save',{draft:edit},token)).status,200)
+      assert.ok(!(await check(token,client,'connection_capabilities',{},true)).operations.includes('media_image'))
+    }finally{await client.close()}
+  }
+  await set(member)
+  console.log('PASS: all 16 site grant combinations across panel, HTTP and MCP, prepared images, live loss and retained references')
 }

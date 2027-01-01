@@ -56,6 +56,12 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
   const first=await http('schedule_save',data)
   assert.equal(first.publish_at,year+'-04-15T09:30:00Z')
   assert.deepEqual(await http('schedule_save',data),first)
+  for(const read of [call,http]){
+    const row=(await read('site_overview',{})).post_schedules[data.content_id]
+    assert.equal(row.revision_id,data.revision_id)
+    assert.equal(row.publish_at,first.publish_at)
+    assert.equal(row.state,'scheduled')
+  }
   await fail('schedule_save',{...data,local_time:year+'-04-15T12:40'},409)
   await fail('schedule_save',{...data,operation_id:randomUUID()},409)
   const replacement=await call('schedule_save',{...data,expected_schedule:first.schedule_id,operation_id:randomUUID()})
