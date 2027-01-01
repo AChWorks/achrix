@@ -2532,7 +2532,7 @@ class DomainSetupTests(unittest.TestCase):
         primary = installer.domain_bindings("first.test")
         self.state = dict(installation=str(installer.uuid.uuid4()), site=str(installer.uuid.uuid4()),
                           ingress="direct", port=9077, native_binding_preview=primary, **primary,
-                          direct_certificates={}, direct_activation=dict(
+                          direct_certificates={"first.test": ["primary", "key"]}, direct_activation=dict(
                               phase="configured", unit="nginx.service", include="conf.d/owned.conf",
                               dropin="nginx.service.d/owned.conf", addresses=["127.0.0.1"]))
         initial = installer.initial_topology(self.state, dict(site="", control="", site_runtime=""))
@@ -2681,6 +2681,65 @@ class DomainSetupTests(unittest.TestCase):
         self.assertEqual(self.admin.call_count, 2)
         self.assertEqual(len(json.loads(self.raw)["sites"]), 3)
         self.assertEqual(set(self.state["direct_activation"]["domains"]), {"second.test", "third.test"})
+
+    def test_prior_added_host_rechecked_after_confirmation(self):
+        self.setup_site()
+        saved = self.raw
+        self.domain = "third.test"
+        self.certs.return_value = {}
+        self.mock(installer, "certificate_choice", return_value=None)
+
+        def rotate(*args, **kwargs):
+            installer.verified_direct_certificate.side_effect = lambda host, pair: host != "second.test"
+            return True
+
+        self.confirm.side_effect = rotate
+        with self.assertRaisesRegex(installer.InstallError, "second.test"):
+            self.setup_site()
+        self.assertEqual(self.raw, saved)
+        self.assertNotIn("pending_domain", self.state)
+        self.issue.assert_not_called()
+        self.activation.assert_called_once()
+
+    def test_split_origin_certificate_drift_before_enrollment_and_on_resume(self):
+        primary = self.state["native_binding_preview"]
+        primary["management_url"] = "https://admin.test/management"
+
+        def generate(name):
+            cert, key = (self.root / (name + suffix) for suffix in (".pem", ".key"))
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                            "-subj", "/CN=" + name, "-addext", "subjectAltName=DNS:" + name,
+                            "-days", "1", "-keyout", key, "-out", cert], capture_output=True, check=True)
+            return [str(cert), str(key)]
+
+        public, admin, extra = map(generate, ("first.test", "admin.test", self.domain))
+        self.state["direct_certificates"] = {"first.test": admin, "admin.test": admin}
+        self.certs.return_value = {self.domain: extra}
+        installer.verified_direct_certificate.side_effect = lambda host, pair: (
+            installer.ingress.certificate_observation(host, *pair, ca_file=pair[0])["state"] == "verified")
+        with self.assertRaisesRegex(installer.InstallError, "first.test"):
+            self.setup_site()
+        for action in (self.register, self.issue, self.prepare, self.admin, self.activation):
+            action.assert_not_called()
+        self.assertFalse(self.path.exists())
+        self.state["direct_certificates"]["first.test"] = public
+        self.activation.side_effect = InterruptedError
+        with self.assertRaises(InterruptedError):
+            self.setup_site()
+        original = [Path(name).read_bytes() for name in public]
+        for dest, source in zip(public, admin):
+            Path(dest).write_bytes(Path(source).read_bytes())
+        with self.assertRaisesRegex(installer.InstallError, "first.test"):
+            self.setup_site()
+        self.activation.assert_called_once()
+        for dest, data in zip(public, original):
+            Path(dest).write_bytes(data)
+        self.activation.side_effect = self.activate
+        self.setup_site()
+        self.assertEqual(self.register.call_count, 2)
+        self.admin.assert_called_once()
+        self.verify.assert_called_once()
+        self.assertNotIn("pending_domain", self.state)
 
     def test_certbot_is_scoped_and_observed_before_enrollment(self):
         self.mock(installer.source, "protected_root_directory")

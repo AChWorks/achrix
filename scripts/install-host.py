@@ -1840,10 +1840,10 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
     control_url = control_url or (previous or {}).get("control_url")
     extras = []
     certificates = dict(certificates)
+    if domains and not state.get("pending_domain"):
+        verify_retained_certificates(state, domains)
     for hostname, item in sorted(domains.items()):
         pair = item["certificate"]
-        require(verified_direct_certificate(hostname, pair),
-                f"Renew or recover the certificate for {hostname} before changing Nginx")
         extras.append((domain_bindings(hostname), site_paths(state, item["site"])[1]))
         certificates[hostname] = pair
     roots = [str(publication), *(str(root) for _, root in extras)] if extras else publication
@@ -2117,15 +2117,28 @@ def issue_certificates(obtain, name, config_root, executable):
              *[value for host in obtain for value in ("-d", host)]])
 
 
+def direct_hosts(state):
+    return {ingress.binding(state["native_binding_preview"][key])[0]
+            for key in ("public_url", "management_url")}
+
+
+def verify_retained_certificates(state, domains):
+    certificates = state["direct_certificates"]
+    require(set(certificates) == direct_hosts(state),
+            "Check the retained certificates for the original public and management hosts")
+    pairs = dict(certificates)
+    pairs.update((host, row["certificate"]) for host, row in domains.items())
+    for name, pair in pairs.items():
+        require(verified_direct_certificate(name, pair),
+                f"Retained TLS material is not currently valid for {name}. Renew or recover the original certificate paths.")
+
+
 def obtain_direct_certificates(state, state_path):
     """Reuse actual trusted certificates or delegate issuance to native Certbot."""
-    hosts = sorted({ingress.binding(state["native_binding_preview"][key])[0]
-                    for key in ("public_url", "management_url")})
+    hosts = sorted(direct_hosts(state))
     retained = state.get("direct_certificates")
     if retained is not None:
-        require(set(retained) == set(hosts) and all(
-            verified_direct_certificate(host, pair) for host, pair in retained.items()),
-            "Retained TLS material is not currently valid; renew or recover its original certificate paths")
+        verify_retained_certificates(state, {})
         return retained
     pending = state.get("pending_certificates")
     if pending is None:
@@ -2268,8 +2281,6 @@ def review_domain_listeners(state, previous, request, checked):
     # An existing site can use a custom TLS port, including port 80.
     extras = []
     for name, row in previous.get("domains", {}).items():
-        require(verified_direct_certificate(name, row["certificate"]),
-                f"Renew or recover the certificate for {name} before changing Nginx")
         extras.append((domain_bindings(name), site_paths(state, row["site"])[1]))
     extras.append((domain_bindings(request["domain"]), site_paths(state, request["site"])[1]))
     sites = ingress.site_groups(state["native_binding_preview"], publication_root(state), extras,
@@ -2401,6 +2412,7 @@ def setup_domain(state, path, value):
         require(hashlib.sha256(raw).hexdigest() == request["before"],
                 "The protected topology changed. Check the existing installation.")
         review_control(state, request, raw)
+    verify_retained_certificates(state, known)
     if not current.get("previous"):
         review_domain_listeners(state, previous, request, checked)
     proposed = domain_topology(state, request, raw)
@@ -2430,9 +2442,12 @@ def setup_domain(state, path, value):
                                                           "private": str(private), "publication": str(publication)}):
         raise InstallCancelled("Domain setup declined")
     require(set(ingress.resolve_origin(domain, 443)["addresses"]) == set(resolved), "DNS changed. Review the domain again.")
+    if not pair:
+        verify_retained_certificates(state, known)
     request["certificate"] = domain_certificate(state, domain, site, pair)
     if not current.get("previous"):
         _, checked = domain_nginx(previous, domain)
+        verify_retained_certificates(state, known)
         review_domain_listeners(state, previous, request, checked)
     state["pending_domain"] = request
     atomic_json(path, state)
@@ -2470,6 +2485,7 @@ def setup_domain(state, path, value):
         candidate.update(profile_sha256=digest, profile_files=hashes)
         state["direct_activation"] = candidate
         atomic_json(path, state)
+    verify_retained_certificates(state, state["direct_activation"]["domains"])
     result = apply_direct_activation(state, path)
     require(result["complete_inventory_verified"], "Previous Nginx configuration restored. Retry this command.")
     state.pop("pending_domain")
