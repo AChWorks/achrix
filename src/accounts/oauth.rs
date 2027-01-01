@@ -265,7 +265,7 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
     (
         "settings:manage",
         SiteCapability::ManageSettings,
-        "Manage session lifetimes",
+        "Manage session lifetimes and image optimization settings",
     ),
     (
         "profile:manage",

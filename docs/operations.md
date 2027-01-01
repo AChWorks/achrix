@@ -284,7 +284,7 @@ Scheduling and zone changes require publication authority. If the grant expires 
 | `theme:archive` | `theme_import`, `theme_export`, `theme_asset_download` | Exchange trusted code, assets and ZIP archives. Import creates an inactive revision. |
 | `publication:manage` | `public_settings_view`, `public_settings_save`, `public_settings_select`, `theme_select`, `publication_select`, `publication_review`, `publication_apply`, `publication_receipt` | Queue, review and activate a whole pending batch, including withdrawals, settings and Theme changes. |
 | `accounts:manage` | `accounts_list`, `accounts_create_local`, `accounts_set_grants` | Site and Control accounts. Control also has `shared_identities_list`, `shared_identity_create`, and two targeted tools `accounts_create_linked` and `accounts_recover_shared`. |
-| `settings:manage` | `session_policy`, `session_policy_set` | Site and Control session lifetimes. |
+| `settings:manage` | `session_policy`, `session_policy_set`, `media_profile`, `media_profile_save` | Site and Control session lifetimes and per-site image optimization settings. |
 | `profile:manage` | `profile_view`, `profile_avatar` | Read your account and update its picture using the returned owner. |
 | `profile:associate` | `profile_associate` | Direct local site accounts only. Confirm with both passwords. Sign in again after association. |
 | `connections:own` | `connections_list`, `connection_disconnect` | Inspect and revoke your own grants. |

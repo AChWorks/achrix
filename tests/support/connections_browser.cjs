@@ -134,6 +134,9 @@ async function test(browser,network){
   const mcp=await connect('mcp',false)
   console.log('PASS: discovery, login continuation, consent and PKCE over TLS')
   const spec=await get(prefix+'/api/openapi.json')
+  const descriptions=spec.components.securitySchemes.oauth.flows.authorizationCode.scopes
+  assert.match(descriptions['settings:manage'],/session lifetimes and image optimization settings/)
+  assert.match(descriptions['media:read'],/Administrators can also read private originals/)
   const paths=Object.fromEntries(Object.entries(spec.paths).map(([path,value])=>[value.post.operationId,path]))
   let site_id,previewUrl,revision,themeId,single
   assert.deepEqual(Object.keys(spec.components.securitySchemes.oauth.flows.authorizationCode.scopes).sort(),full.split(' ').sort())

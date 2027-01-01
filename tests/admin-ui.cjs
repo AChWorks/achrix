@@ -121,6 +121,15 @@ async function run(browser){
     return route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/${css}"><script data-page="app" type="application/json">${JSON.stringify(initial)}</script><div id="app"></div><script type="module" src="/${script}"></script>`})
   })
   for(const locale of ['en','fa']){
+    current={...props('authorize',locale),consent:{full:false,client:'Editor',callback:'https://editor.test/',
+      resource:management+'/mcp',scope:'settings:manage media:read',login:'Admin',action:management}}
+    await page.goto(management+'?view=authorize')
+    const setting=page.getByRole('checkbox',{name:locale==='fa'?/نشست‌ها و تنظیمات بهینه‌سازی تصاویر/:/session lifetimes and image optimization settings/})
+    const images=page.getByRole('checkbox',{name:locale==='fa'?/مدیران به فایل‌های اصلی خصوصی/:/Administrators can also read private originals/})
+    await setting.waitFor()
+    assert.ok(await images.isChecked())
+    await setting.uncheck()
+    assert.equal(await page.locator('input[name=selected]').inputValue(),'media:read')
     for(const [screen,selector] of Object.entries({login:'.admin-login',sites:'.admin-main .admin-card',overview:'.admin-metrics',accounts:'.admin-accounts',settings:'.admin-settings-groups',operations:'.admin-facts',themes:'.admin-overview-grid',media:'.admin-library',publication:'.admin-publication',posts:'.admin-content-table',pages:'.admin-content-table',editor:'.editorial-document'})){
       current=props(screen==='editor'?'posts':screen,locale)
       if(screen==='login')delete current.actor

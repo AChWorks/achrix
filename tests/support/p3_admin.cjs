@@ -168,7 +168,7 @@ module.exports.associate=async({page,base,button,connect,request,mcpClient})=>{
   await page.goto(base)
   await login(shared,'shared')
   const sharedToken=await connect('api',false,'full',false,null,'content:read profile:manage connections:own')
-  assert.equal((await request('profile_associate',{},sharedToken)).status,400)
+  assert.ok(!(await (await request('connection_capabilities',{},sharedToken)).json()).operations.includes('profile_associate'))
   assert.equal((await request('content_list',{kind:'post'},sharedToken)).status,200)
   console.log('PASS: grant loss, two-password association, invalidated connections and shared sign-in')
 }
@@ -192,12 +192,11 @@ async function comparePermissions({page,base,connect,request,mcpClient,operator,
   for(let bits=0;bits<16;bits++){
     const grants={administrator:false,content_read:!!(bits&1),draft_edit:!!(bits&2),theme_author:!!(bits&4),media_select:!!(bits&8)}
     await set(grants)
-    const ctx=await page.evaluate(async url=>{
-      const html=await (await fetch(url)).text()
-      const doc=new DOMParser().parseFromString(html,'text/html')
-      const {props}=JSON.parse(doc.querySelector('script[type="application/json"]')?.textContent||doc.querySelector('#app').dataset.page)
+    await page.goto(base)
+    const ctx=await page.evaluate(()=>{
+      const {props}=JSON.parse(document.querySelector('script[type="application/json"]')?.textContent||document.querySelector('#app').dataset.page)
       return props.editorial_context
-    },base)
+    })
     assert.deepEqual([ctx.can_read,ctx.can_edit,ctx.can_theme,ctx.can_select_media,ctx.can_media,ctx.can_publish],
       [grants.content_read,grants.draft_edit,grants.theme_author,grants.media_select,false,false])
     const expected=[ctx.can_read&&'content:read',ctx.can_edit&&'draft:write',ctx.can_theme&&'theme:author',
@@ -236,7 +235,13 @@ async function comparePermissions({page,base,connect,request,mcpClient,operator,
       const {receipt}=await saved.json()
       const write=await client.callTool({name:'draft_save',arguments:make()})
       assert.equal(write.structuredContent?.status,'saved')
+      // The read consent explicitly covers originals for administrators.
+      // Changing the account never adds unrelated scopes to the same bearer.
+      await set({...grants,administrator:true})
+      await check(token,client,'media_original',source,true)
+      await check(token,client,'accounts_list',{},false)
       await set({...grants,media_select:false})
+      await check(token,client,'media_original',source,false)
       await check(token,client,'media_ready_list',{},false)
       await check(token,client,'media_image',source,false)
       await check(token,client,'draft_save',make(),false)
