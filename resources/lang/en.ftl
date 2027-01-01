@@ -1180,3 +1180,5 @@ connection_policy_invalid = Check server settings
 connection_setup_help = How to set up a connection
 connection_setup_manual = If automatic setup is off, register the client below. You can still upload files directly when chat import is off.
 connection_setup_operator = The server administrator can configure each option separately for the required HTTPS origins and restart the management service. These settings apply to the whole installation.
+schedule_moved = Site storage changed. Review the post at its new location and reschedule it.
+schedule_check_unavailable = Connection status could not be checked. Refresh the schedule to try again.

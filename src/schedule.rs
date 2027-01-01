@@ -29,9 +29,13 @@ pub(crate) struct Schedule {
     error: Option<String>,
     /// Advisory for pending work: route_already_owned or revision_changed.
     revision_warning: Option<String>,
-    /// authority_unavailable, renewal_needed or grant_expires_before_publication.
+    /// authority_unavailable, renewal_needed, grant_expires_before_publication or check_unavailable.
     /// A connection can be renewed or revoked before publication.
     connection_warning: Option<String>,
+    // Service-only input to the live authority check. Never part of a
+    // saved receipt, response or schema.
+    #[serde(skip)]
+    delegated_authority: Option<String>,
     public_url: Option<String>,
 }
 #[derive(JsonSchema, Serialize)]
@@ -187,6 +191,11 @@ async fn inspect_revisions(
     } else {
         SiteCapability::PublishContent
     };
+    // Stored revision routes are normalized and site-relative. Publication
+    // owns the full URL path, including a possible nested site prefix.
+    let binding = crate::publication::settings::binding(site).await?;
+    let base = crate::editorial::store::canonical_at(&binding, "/")?;
+    let prefix = base.path().trim_end_matches('/');
     let rows: Vec<Check> =
         accounts::read_site(actor, site, capability, async |conn| {
             db::query!(
@@ -196,7 +205,7 @@ async fn inspect_revisions(
                        WHEN p.owner_key<>('content:' || r.content_id::text) THEN 'route_already_owned'
                   END AS warning
                  FROM editorial_revisions r JOIN editorial_content c ON c.id=r.content_id
-                 LEFT JOIN publication_routes p ON p.route=r.route
+                 LEFT JOIN publication_routes p ON p.route=({prefix}::text || r.route)
                  WHERE r.id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))"
             )
             .select_as()
@@ -264,16 +273,19 @@ async fn rows(
     db::query!(conn,r#"SELECT id::text AS schedule_id,content_id::text AS content_id,revision_id::text AS revision_id,
        ''::text AS title,local_time,time_zone,to_char(scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS publish_at,
        state,error,public_url,NULL::text AS revision_warning,
+       CASE WHEN state='scheduled' AND authority->>'connection' IS NOT NULL THEN authority::text END AS delegated_authority,
        CASE WHEN state='scheduled' AND authority->>'connection' IS NOT NULL THEN
-         NULLIF(COALESCE((SELECT CASE
-             WHEN COALESCE(g.grant_expires_at,g.expires_at)<=statement_timestamp() THEN 'authority_unavailable'
-             WHEN COALESCE(g.grant_expires_at,g.expires_at)<=scheduled_at THEN
-                 CASE WHEN g.renewable THEN 'renewal_needed' ELSE 'grant_expires_before_publication' END
-             ELSE 'ok' END
-             FROM oauth_connections g JOIN oauth_owners o USING(owner_key)
-             WHERE g.id=(authority->>'connection')::uuid AND o.enabled AND g.token_digest IS NOT NULL),
-             'authority_unavailable'),'ok') END AS connection_warning
-       FROM scheduled_posts WHERE site_id={site}::uuid
+           CASE WHEN deadline IS NULL OR deadline<=statement_timestamp() THEN 'authority_unavailable'
+                WHEN deadline<=scheduled_at AND renewable THEN 'renewal_needed'
+                WHEN deadline<=scheduled_at THEN 'grant_expires_before_publication' END
+       END AS connection_warning
+       FROM scheduled_posts q
+       LEFT JOIN LATERAL (
+           SELECT COALESCE(g.grant_expires_at,g.expires_at) AS deadline,g.renewable
+           FROM oauth_connections g
+           WHERE g.id=(q.authority->>'connection')::uuid AND g.token_digest IS NOT NULL
+       ) grant_status ON TRUE
+       WHERE site_id={site}::uuid
        AND (NOT {attention_only} OR state='attention')
        AND ({month}::text IS NULL OR to_char(scheduled_at AT TIME ZONE {zone}::text,'YYYY-MM')={month}::text)
        AND ({content}::uuid IS NULL OR content_id={content}::uuid)
@@ -281,6 +293,39 @@ async fn rows(
        AND ({after}::uuid IS NULL OR (scheduled_at,id)>(SELECT scheduled_at,id FROM scheduled_posts WHERE site_id={site}::uuid AND id={after}::uuid))
        ORDER BY scheduled_at,id LIMIT 26"#).select_as().await
 }
+// A valid renewal window alone does not imply the user is still a
+// publisher. Check each distinct delegated authority on the visible page
+// once, using the same account, binding and permission rules as the runner.
+async fn inspect_connections(site: Uuid, items: &mut [Schedule]) -> Result<()> {
+    let mut checked = std::collections::BTreeMap::new();
+    for item in items {
+        let Some(encoded) = item.delegated_authority.take() else {
+            continue;
+        };
+        if item.connection_warning.as_deref() == Some("authority_unavailable") {
+            continue;
+        }
+        let status = if let Some(previous) = checked.get(&encoded) {
+            *previous
+        } else {
+            let authority: ScheduledAuthority = serde_json::from_str(&encoded)?;
+            let status = match authority.resolve(site).await {
+                Ok(_) => None,
+                Err(e) if matches!(e.status().as_u16(), 401 | 403 | 404 | 410) => {
+                    Some("authority_unavailable")
+                }
+                Err(_) => Some("check_unavailable"),
+            };
+            checked.insert(encoded, status);
+            status
+        };
+        if let Some(code) = status {
+            item.connection_warning = Some(code.to_owned());
+        }
+    }
+    Ok(())
+}
+
 impl List {
     async fn handle(self, actor: &Principal, site: Uuid) -> Result<Page> {
         authorize(actor, site).await?;
@@ -315,6 +360,7 @@ impl List {
         } else {
             None
         };
+        inspect_connections(site, &mut items).await?;
         inspect_revisions(actor, site, &mut items, true).await?;
         Ok(Page {
             time_zone,

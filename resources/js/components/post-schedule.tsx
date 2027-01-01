@@ -40,6 +40,8 @@ const guidance:Record<string,string>={
   renewal_needed:'schedule_renew',
   grant_expires_before_publication:'schedule_expiry',
   site_disabled:'schedule_paused',
+  site_placement_changed:'schedule_moved',
+  check_unavailable:'schedule_check_unavailable',
   schedule_conflict:'schedule_latest',
   publication_conflict:'schedule_publication',
   invalid_publication:'schedule_invalid',

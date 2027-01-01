@@ -55,6 +55,7 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   await fail('schedule_save',await make('page'),409)
   const first=await http('schedule_save',data)
   assert.equal(first.revision_warning,null)
+  assert.ok(!Object.hasOwn(first,'delegated_authority'))
   assert.equal(first.connection_warning,'renewal_needed')
   if(network){
     const info=await (await request('site_observation',{site_id})).json()
@@ -135,7 +136,15 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   assert.match(moved.schedule_id,/^[a-f0-9-]{36}$/)
   sql("UPDATE scheduled_posts SET data_epoch=data_epoch-1 WHERE id='"+moved.schedule_id+"'")
   await due(moved.schedule_id,'attention')
-  assert.equal((await read(moved)).public_url,null)
+  const relocated=await read(moved)
+  assert.equal(relocated.public_url,null)
+  assert.equal(relocated.error,'site_placement_changed')
+  for(const lang of ['fa','en']){
+    await page.goto(base+'?view=posts&schedules=attention&lang='+lang+selected)
+    const dialog=page.locator('dialog[open]')
+    await dialog.getByText(lang==='fa'?/محل ذخیره‌سازی سایت تغییر کرده/:/Site storage changed/).first().waitFor()
+    await page.keyboard.press('Escape')
+  }
   await call('schedule_cancel',action(moved))
   const pending=await make()
   pending.time_zone=original
