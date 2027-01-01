@@ -5,6 +5,7 @@ import {lazy,Suspense,useState} from 'react'
 import {ReviewDialog,inputClass,primary,secondary} from '../components/admin'
 import {type ThemeView} from '../components/themes'
 import {useLeaveGuard} from '../components/admin-hooks'
+import {MenuChecks,type MenuCheck} from '../components/menu-checks'
 import {MenuEditor} from '../components/navigation'
 import {RoutingFields} from '../components/public-routing'
 import {MediaPicker} from '../components/media'
@@ -15,7 +16,7 @@ import type {Site} from './Sites'
 
 const Diff=lazy(()=>import('./ThemeDiff'))
 type Props={address:string;actor:string;target:Site;sites:Site[];locale:string;t:Translate;close:()=>void}
-type Proposal={site_id:string;source_site_id:string;source_revision_id:string|null;expected_head:string|null;current:Settings;proposed:Settings;source_has_logo:boolean;source_has_favicon:boolean}
+type Proposal={menu_checks:MenuCheck[];site_id:string;source_site_id:string;source_revision_id:string|null;expected_head:string|null;current:Settings;proposed:Settings;source_has_logo:boolean;source_has_favicon:boolean}
 type Copy={theme_id:string;revision_id:string;source_site_id:string;source_revision_id:string}
 type Save={revision_id:string;expected_head:string|null;settings:Settings}
 type Intent={kind:'theme-copy';body:Copy}|{kind:'public-settings-save';body:Save}
@@ -77,7 +78,8 @@ function Choices({review,ctx,t,locale,patch,change,save,conflict}:ChoiceProps){
         </label>)}
       </div>
       {patch.navigation&&<><p className="admin-muted text-sm">{t('reuse_links')}</p>
-        <MenuEditor menus={draft.navigation} t={t} change={navigation=>change({...patch,navigation})}/></>}
+        <MenuEditor menus={draft.navigation} t={t} change={navigation=>change({...patch,navigation})}/>
+        <MenuChecks checks={review.menu_checks} menus={draft.navigation} t={t}/></>}
       {patch.redirects&&<RoutingFields redirectsOnly draft={draft} t={t} setField={(key,value)=>change({...patch,[key]:value})}/>}
       <p className="admin-muted text-sm">{t('reuse_images')}</p>
       <div className="grid gap-2 sm:grid-cols-2">

@@ -31,6 +31,7 @@ pub(crate) struct Proposal {
     pub current: Settings,
     /// Candidate values only. Identity images always remain destination-owned.
     pub proposed: Settings,
+    pub menu_checks: Vec<super::store::routing::MenuCheck>,
     pub source_has_logo: bool,
     pub source_has_favicon: bool,
 }
@@ -83,12 +84,27 @@ pub(crate) async fn reuse_review(actor: &Principal, site: Uuid, input: Reuse) ->
     for menu in &mut proposed.navigation {
         suggest_links(&mut menu.links, source, &from, &base, &claims);
     }
-    let (expected_head, current) = accounts::read_site(actor, site, cap, async |conn| {
-        let head = heads(conn).await?.head_revision;
-        let settings = value(conn, head.as_deref()).await?;
-        Ok((head, settings))
-    })
+    let destination = binding(site).await?;
+    let destination_claims = OriginClaims::load(
+        laravel::config().section::<Topology>(),
+        destination.origin(),
+    )
     .await?;
+    let (expected_head, current, menu_checks) =
+        accounts::read_site(actor, site, cap, async |conn| {
+            let head = heads(conn).await?.head_revision;
+            let settings = value(conn, head.as_deref()).await?;
+            let checks = super::store::routing::menu_checks(
+                conn,
+                site,
+                &destination,
+                &destination_claims,
+                &proposed.navigation,
+            )
+            .await?;
+            Ok((head, settings, checks))
+        })
+        .await?;
     for id in [source, site] {
         accounts::admit_site_mutation(actor, id, cap).await?;
     }
@@ -103,6 +119,7 @@ pub(crate) async fn reuse_review(actor: &Principal, site: Uuid, input: Reuse) ->
         expected_head,
         current,
         proposed,
+        menu_checks,
         source_has_logo,
         source_has_favicon,
     })

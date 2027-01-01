@@ -32,6 +32,8 @@ struct Index {
     language: String,
     direction: String,
     title: String,
+    #[serde(default)]
+    shell: Option<super::render::DiscoveryShell>,
     record_missing: bool,
     #[serde(default)]
     custom_not_found: bool,
@@ -144,6 +146,7 @@ impl Projection {
             version: 1,
             home: path_at(&plan.binding, "/"),
             title: settings.title.clone(),
+            shell: Some(plan.presentation.discovery_shell()?),
             language: settings.language.clone(),
             direction: settings.direction.as_str().into(),
             record_missing: settings.record_missing,

@@ -171,6 +171,7 @@ pub(crate) struct Comparison {
     changes: Vec<Difference>,
 }
 #[derive(JsonSchema, Serialize)]
+#[schemars(transform = crate::schema::portable_integers)]
 struct Difference {
     index: usize,
     left: Option<Value>,
@@ -200,6 +201,7 @@ impl Compare {
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = crate::schema::portable_integers)]
 pub(crate) struct Patch {
     content_id: String,
     operation_id: String,

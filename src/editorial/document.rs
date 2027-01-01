@@ -76,6 +76,7 @@ struct SeoAttrs {
 
 #[derive(JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = crate::schema::portable_integers)]
 struct HeadingAttrs {
     #[schemars(range(min = 1, max = 6))]
     level: u8,

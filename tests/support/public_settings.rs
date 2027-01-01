@@ -188,6 +188,13 @@ pub(super) async fn root(
     select(app, session, A, json!(id)).await;
     let reviewed = review(app, session, A).await;
     assert_eq!(reviewed["settings_pending"], true);
+    let checks = &reviewed["menu_checks"];
+    assert_eq!(checks[0]["status"], "missing");
+    assert_eq!(
+        checks[0]["href"],
+        "/fixture-missing?do_not_report=secret#section"
+    );
+    assert_eq!(checks[2]["status"], "unchecked");
     assert_eq!(reviewed["robots"]["owner"], "host");
     assert_eq!(
         reviewed["robots"]["opt_out_agents"],
@@ -221,6 +228,13 @@ pub(super) async fn root(
     assert!(article.contains("Public fixture &lt;title&gt;"));
     assert!(article.contains("خبرها &amp; home"));
     assert!(home.contains("Public site description") && home.contains("lang=\"fa\" dir=\"rtl\""));
+    assert!(home.contains("نقشهٔ سایت"));
+    let after = review(app, session, A).await;
+    assert_eq!(after["settings_pending"], false);
+    assert_eq!(
+        after["menu_checks"][1],
+        json!({"href":"/fixture-publication","status":"published"})
+    );
     assert!(!article.contains("name=\"robots\""));
     assert_eq!(
         tree.retained_artifact(root, "/legacy/")?,
@@ -254,19 +268,35 @@ pub(super) async fn root(
     if let Some(http) = super::publication_http::PublicHttp::start(
         &std::path::PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a"),
     ) {
-        for query in ["secret=one", "secret=two"] {
+        let search = http.request("/?q=%22%3Cscript%3E", &[]);
+        assert_eq!(search.status, 200);
+        assert_eq!(search.header("x-robots-tag"), Some("noindex"));
+        let search = String::from_utf8(search.body).unwrap();
+        assert!(search.contains(r#"value="&quot;&lt;script&gt;""#));
+        assert_eq!(search.matches(r#"role="search""#).count(), 1);
+        assert!(search.contains("جست‌وجو") && search.contains("نقشهٔ سایت"));
+        assert!(search.contains("خبرها &amp; home") && search.contains("Off site"));
+        // Distinguish visitor input from published menu query parameters.
+        for query in ["private_input=one", "private_input=two"] {
             let missing = http.request(&format!("/nothing-here?{query}"), &[]);
             assert_eq!(missing.status, 404);
             let body = String::from_utf8(missing.body).unwrap();
             assert!(
                 body.contains("Missing fixture &lt;title&gt;")
                     && body.contains("Try our home page.")
-                    && !body.contains("secret")
+                    && body.contains("نقشهٔ سایت")
+                    && body.contains("خبرها &amp; home")
+                    && body.contains("جست‌وجو")
+                    && !body.contains("private_input")
             );
         }
         let report = diagnostics(app, session, A).await;
         assert_eq!(report["missing_paths"]["/nothing-here"], 2);
-        assert!(!report["missing_paths"].to_string().contains("secret"));
+        assert!(
+            !report["missing_paths"]
+                .to_string()
+                .contains("private_input")
+        );
         let redirect = http.request("/legacy/", &[]);
         assert_eq!(redirect.status, 308);
         assert_eq!(
@@ -487,10 +517,12 @@ pub(super) async fn nested(
     let next = tree.active()?.unwrap();
     assert_eq!(inode(next, "/news/archive-fixture-01")?, article);
     assert_ne!(inode(next, archive)?, archive_inode);
-    assert!(
-        fs::read_to_string(tree.artifact_path(next, archive, "html")?)?
-            .contains("lang=\"fa\" dir=\"rtl\"")
-    );
+    let localized = fs::read_to_string(tree.artifact_path(next, archive, "html")?)?;
+    assert!(localized.contains("lang=\"fa\" dir=\"rtl\""));
+    assert!(localized.contains("بایگانی") && localized.contains("صفحهٔ بعد"));
+    assert!(localized.contains("نقشهٔ سایت") && !localized.contains("Next page"));
+    let home = fs::read_to_string(tree.artifact_path(next, "/news/", "html")?)?;
+    assert!(home.contains("خانه") && home.contains("بایگانی"));
     select(app, session, target, Value::Null).await;
     apply(app, session, target).await;
     println!(

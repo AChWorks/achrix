@@ -1134,3 +1134,11 @@ daily_host_off = مدیریت میزبان متصل نیست
 daily_media_select = انتخاب تصاویر آماده
 daily_other_unavailable = برای دیدن تغییرات، بررسی جداگانه را باز کنید.
 daily_term_count = تغییرات دسته و برچسب در انتظار انتشار: { $count }
+
+daily_public_warning = این پیوندهای فهرست ممکن است خطای ۴۰۴ بدهند. پیش از انتشار، پیوندها را اصلاح کنید یا صفحه‌های مقصد را به انتشار اضافه کنید.
+daily_public_checked = جزئیات پیوندهای فهرست
+daily_public_scope = مسیرهای منتشرشدهٔ همین سایت بدون تغییرات در انتظار انتشار بررسی شده‌اند. پیوندهای خارجی و نشانی‌های جدید را جداگانه بررسی کنید.
+daily_public_missing = مسیر منتشر نشده است
+daily_public_home = صفحهٔ اصلی سایت
+daily_public_published = مسیر منتشرشده
+daily_public_unchecked = بررسی نشده

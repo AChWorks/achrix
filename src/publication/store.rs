@@ -264,6 +264,7 @@ pub struct Review {
     pub robots: settings::RobotsPlan,
     pub dependency_digest: String,
     pub proposed_settings: Settings,
+    pub menu_checks: Vec<routing::MenuCheck>,
     pub previous_settings: Settings,
     pub affected_articles: Option<i64>,
     pub pending: Page<Pending>,
@@ -568,6 +569,7 @@ pub async fn review(
         intended_theme_id: selected_theme.theme_id,
         proposed_theme_resources: selected_theme.source.external_resources,
         affected_articles,
+        menu_checks: routing::menu_checks(conn, site, &binding, &claims, &current_settings.navigation).await?,
         proposed_settings: current_settings,
         previous_settings,
         settings_pending: s.settings_revision != h.intended_revision,
@@ -1487,7 +1489,12 @@ async fn plan(
                     )
                 };
                 plan.presentation.sections = peers.related(&plan.presentation.theme.theme, &e);
-                terms.decorate(&binding, &revision.revision_id, &mut body)?;
+                terms.decorate(
+                    &binding,
+                    &revision.revision_id,
+                    render::labels(&revision.language),
+                    &mut body,
+                )?;
                 plan.work.articles += 1;
                 let html = render::article(&revision, &e, &canonical, body, &plan.presentation)?;
                 discovery.update(
@@ -1682,11 +1689,12 @@ async fn plan(
         },
     )?;
     let home_path = path_at(&binding, "/");
-    let navigation = archive_navigation(&binding, &collections);
+    let navigation = archive_navigation(&binding, &collections, plan.presentation.labels());
     if plan.refresh_home
         || !plan.presentation.sections.is_empty()
         || !same_listing(&previous_latest, &latest, plan.presentation.custom_markup())
-        || archive_navigation(&binding, &previous_collections) != navigation
+        || archive_navigation(&binding, &previous_collections, plan.presentation.labels())
+            != navigation
         || !plan.retained_html(&home_path)
     {
         plan.work.collections += 1;

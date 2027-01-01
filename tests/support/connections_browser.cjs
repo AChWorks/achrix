@@ -150,6 +150,29 @@ async function test(browser,network){
   try{
     const {tools}=await client.listTools()
     assert.deepEqual(tools.map(t=>t.name).sort(),Object.keys(paths).sort())
+    // Validate both catalogs, including nested map values and schema definitions.
+    for(const catalog of [spec,tools]){
+      assert.doesNotMatch(JSON.stringify(catalog),/"format":"uint[0-9]*"/)
+      const counts=new Set()
+      function walk(value){
+        if(!value||typeof value!=='object')return
+        if(value.properties){
+          for(const key of ['pages_checked','missing_paths','count','offset','index','remove']){
+            if(!Object.hasOwn(value.properties,key))continue
+            if(key==='count'&&!value.properties.source)continue
+            if(key==='index'&&!value.properties.remove&&!value.properties.left)continue
+            let field=value.properties[key]
+            if(key==='missing_paths')field=field.additionalProperties
+            assert.ok([field.type].flat().includes('integer'),key)
+            assert.equal(field.minimum,0,key)
+            counts.add(key)
+          }
+        }
+        Object.values(value).forEach(walk)
+      }
+      walk(catalog)
+      assert.equal(counts.size,6)
+    }
     for(const tool of tools){
       const op=spec.paths[paths[tool.name]].post
       assert.deepEqual(tool._meta.securitySchemes,[{type:'oauth2',scopes:op.security[0].oauth}])

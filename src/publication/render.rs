@@ -28,8 +28,8 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v7";
-const REFERENCE_OUTPUT: &str = "1156a2e2ec93a85be5a0bf9969a4dccd10bccca67c3b286dd79925f8563d65dd";
+const OUTPUT_VERSION: &str = "achrix.public-output.v8";
+const REFERENCE_OUTPUT: &str = "1bbe2f7d2cdfa22e0d1b014684818cc572a7411e8a35ad5107dceac1ad937d18";
 
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {
@@ -168,6 +168,55 @@ struct Site<'a> {
     menus: &'a [Menu],
     navigation: Vec<&'a MenuLink>,
 }
+pub(super) struct Labels {
+    pub home: &'static str,
+    pub archive: &'static str,
+    pub page: &'static str,
+    pub previous: &'static str,
+    pub next: &'static str,
+    breadcrumb: &'static str,
+    more: &'static str,
+}
+
+fn persian(language: &str) -> bool {
+    language
+        .split('-')
+        .next()
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("fa"))
+}
+
+pub(super) fn labels(language: &str) -> &'static Labels {
+    if persian(language) {
+        &Labels {
+            home: "خانه",
+            archive: "بایگانی",
+            page: "صفحه",
+            previous: "صفحهٔ قبل",
+            next: "صفحهٔ بعد",
+            breadcrumb: "مسیر صفحه",
+            more: "مطالب بیشتر",
+        }
+    } else {
+        &Labels {
+            home: "Home",
+            archive: "Archive",
+            page: "Page",
+            previous: "Previous page",
+            next: "Next page",
+            breadcrumb: "Breadcrumb",
+            more: "More content",
+        }
+    }
+}
+
+#[derive(Serialize, serde::Deserialize)]
+pub(super) struct DiscoveryShell {
+    head: String,
+    before_query: String,
+    after_query: String,
+    footer: String,
+}
+
 pub(crate) struct Presentation {
     settings: Settings,
     logo: Option<String>,
@@ -308,14 +357,17 @@ impl Presentation {
     pub(super) fn custom_layout(&self) -> bool {
         self.theme.custom_layout
     }
-    fn home_label(&self) -> &str {
+    pub(super) fn labels(&self) -> &'static Labels {
+        labels(&self.settings.language)
+    }
+    fn home_label(&self, language: &str) -> &str {
         if self.settings.title.is_empty() {
-            "Home"
+            labels(language).home
         } else {
             &self.settings.title
         }
     }
-    fn site(&self) -> Site<'_> {
+    fn site(&self, language: &str) -> Site<'_> {
         Site {
             title: &self.settings.title,
             logo: self.logo.as_deref(),
@@ -325,7 +377,7 @@ impl Presentation {
             direction: self.settings.direction.as_str(),
             base_address: &self.home,
             home: &self.home,
-            home_label: self.home_label(),
+            home_label: self.home_label(language),
             sitemap: &self.sitemap,
             menus: &self.settings.navigation,
             navigation: self
@@ -336,6 +388,36 @@ impl Presentation {
                 .flat_map(|menu| &menu.links)
                 .collect(),
         }
+    }
+    /// Request-dependent pages use only built-in, autoescaped templates,
+    /// the published identity, and safe appearance settings. No custom
+    /// scripts, resources or markup can observe a visitor's search query.
+    pub(super) fn discovery_shell(&self) -> Result<DiscoveryShell> {
+        let language = &self.settings.language;
+        let data = minijinja::context! {
+            site => self.site(language),
+            page => minijinja::context! { language => language },
+        };
+        let header = DEFAULT.slot("header.html", &data)?;
+        // Split on built-in markup that escaped menu labels cannot supply.
+        // The adapter inserts only an escaped value attribute at this point.
+        let (before, after) = header
+            .split_once(r#"<input type="search""#)
+            .ok_or_else(|| Error::msg("Missing built-in search input"))?;
+        let mut head = format!(
+            "<style>{}{}</style>",
+            DEFAULT.theme.sources.css,
+            self.theme.theme.appearance_css()?
+        );
+        if let Some(icon) = &self.favicon {
+            head.push_str(&format!(r#"<link rel="icon" href="{}">"#, escape(icon)));
+        }
+        Ok(DiscoveryShell {
+            head,
+            before_query: format!(r#"{before}<input type="search""#),
+            after_query: after.into(),
+            footer: DEFAULT.slot("footer.html", &data)?,
+        })
     }
     fn data(&self, page: &Page<'_>, body: &Body, entries: &[Entry]) -> Value {
         let listed = |items: &[Entry]| {
@@ -402,7 +484,7 @@ impl Presentation {
             })
             .collect::<Value>();
         minijinja::context! {
-            site=>self.site(),page=>page,
+            site=>self.site(page.language),page=>page,
             entries=>listed(entries), sections=>sections,
             body=>Value::from_safe_string(body.html.clone()),
             article=>fragments.clone(), listing=>fragments,
@@ -891,7 +973,10 @@ fn article_data(page: &Page<'_>, body: &Rendered, presentation: &Presentation) -
         .map(|(name, url)| (name.as_str(), url.as_str()))
         .collect();
     if links.is_empty() {
-        links.push((presentation.home_label(), presentation.home.as_str()));
+        links.push((
+            presentation.home_label(page.language),
+            presentation.home.as_str(),
+        ));
     }
     links.push((page.title, page.url));
     let trail = breadcrumb_data(links);
@@ -1013,11 +1098,14 @@ pub(crate) struct TaxonomyArchive<'a> {
     pub number: i32,
 }
 
-pub(crate) fn breadcrumbs(links: &[NavLink]) -> String {
+pub(super) fn breadcrumbs(links: &[NavLink], labels: &Labels) -> String {
     if links.is_empty() {
         return String::new();
     }
-    let mut html = String::from(r#"<nav aria-label="Breadcrumb" class="achrix-breadcrumb"><ol>"#);
+    let mut html = format!(
+        r#"<nav aria-label="{}" class="achrix-breadcrumb"><ol>"#,
+        labels.breadcrumb
+    );
     for link in links {
         html.push_str(&format!(
             r#"<li><a href="{}">{}</a></li>"#,
@@ -1039,13 +1127,13 @@ pub(crate) fn collection_page(
     taxonomy: Option<&TaxonomyArchive<'_>>,
 ) -> Result<Vec<u8>> {
     let title = if is_home {
-        presentation.home_label()
+        presentation.home_label(&presentation.settings.language)
     } else {
         title
     };
     let mut body = String::from("<section data-achrix-content>");
     if let Some(t) = taxonomy {
-        body.push_str(&breadcrumbs(&t.breadcrumbs));
+        body.push_str(&breadcrumbs(&t.breadcrumbs, presentation.labels()));
         body.push_str(&format!("<h1>{}</h1>", escape(t.name)));
         if let Some(image) = t.picture {
             // This decorative banner immediately follows the term heading.
@@ -1090,7 +1178,10 @@ pub(crate) fn collection_page(
     }
     body.push_str("</ul>");
     let nav_start = body.len();
-    body.push_str("<nav aria-label=\"More content\"><ul>");
+    body.push_str(&format!(
+        r#"<nav aria-label="{}"><ul>"#,
+        presentation.labels().more
+    ));
     for (url, label) in navigation {
         body.push_str(&format!(
             "<li><a href=\"{}\">{}</a></li>",
@@ -1191,11 +1282,7 @@ pub(crate) fn not_found(presentation: &Presentation) -> Result<Vec<u8>> {
         return Err(crate::editorial::store::invalid("Missing 404 layout"));
     }
     let settings = &presentation.settings;
-    let fa = settings
-        .language
-        .split('-')
-        .next()
-        .is_some_and(|lang| lang.eq_ignore_ascii_case("fa"));
+    let fa = persian(&settings.language);
     let title = if !settings.not_found_title.is_empty() {
         &settings.not_found_title
     } else if fa {
@@ -1539,7 +1626,7 @@ mod tests {
             false,
         )?;
         for presentation in [&public, &isolated] {
-            assert_eq!(presentation.site().navigation.len(), 2);
+            assert_eq!(presentation.site(&settings.language).navigation.len(), 2);
             let output = String::from_utf8(sample(presentation)?).unwrap();
             let doc = Html::parse_document(&output);
             let nav = selector("header nav");
@@ -1569,6 +1656,63 @@ mod tests {
                 doc.select(&selector("footer nav[aria-label=Info] a"))
                     .count(),
                 1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_uses_public_identity_without_custom_code() -> Result<()> {
+        let binding = Binding::parse("https://example.test/site")?;
+        let mut theme = Theme::builtin();
+        theme.sources.header = "<script>untrusted()</script>".into();
+        theme.sources.css = "body{background:url(https://untrusted.test/)}".into();
+        theme.settings.insert(
+            "appearance.link".into(),
+            model::Setting::Text("#123abc".into()),
+        );
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "title": "A <test>", "language":"fa-IR","direction":"rtl",
+            "navigation":[{"name":"Menu","placement":"header","links":[
+                {"label":"<input type=\"search\">","href":"more"}
+            ]}]
+        }))?;
+        let mut presentation = Presentation::new(&binding, &settings, Some(theme))?;
+        presentation.logo = Some("https://example.test/site/logo.png".into());
+        presentation.favicon = Some("https://example.test/site/icon.png".into());
+        let shell = presentation.discovery_shell()?;
+        let markup = format!(
+            r#"{}{} value="example"{}{}"#,
+            shell.head, shell.before_query, shell.after_query, shell.footer
+        );
+        assert!(!markup.contains("untrusted"));
+        assert!(markup.contains("a{color:#123abc}"));
+        assert!(markup.contains("A &lt;test&gt;") && markup.contains("نقشهٔ سایت"));
+        let doc = Html::parse_document(&markup);
+        assert_eq!(doc.select(&selector("input")).count(), 1);
+        for (target, attr, expected) in [
+            (
+                "img.achrix-logo",
+                "src",
+                "https://example.test/site/logo.png",
+            ),
+            (
+                "link[rel=icon]",
+                "href",
+                "https://example.test/site/icon.png",
+            ),
+            ("header nav a", "href", "https://example.test/site/more"),
+            ("form.achrix-search", "action", "https://example.test/site/"),
+            ("form input", "aria-label", "جست‌وجو"),
+            ("form input", "value", "example"),
+        ] {
+            assert_eq!(
+                doc.select(&selector(target))
+                    .next()
+                    .unwrap()
+                    .value()
+                    .attr(attr),
+                Some(expected)
             );
         }
         Ok(())

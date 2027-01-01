@@ -135,6 +135,7 @@ pub enum Setting {
 /// A portable, declarative query. Never includes the resolved site's cards.
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(transform = crate::schema::portable_integers)]
 pub enum Section {
     Latest {
         count: Option<usize>,
@@ -470,11 +471,15 @@ impl Theme {
         })
     }
     pub fn custom_markup(&self) -> bool {
+        // A saved appearance-only theme with the exact v7 built-in footer
+        // still requires no executable Theme profile after localization.
+        const V7_FOOTER: &str = "d283179585043ee00260812fae623bd8eeef45f713f074562ce84cb4e07bb0cd";
         let builtin = Sources::builtin();
         self.sources.head != builtin.head
             || self.sources.header != builtin.header
             || self.sources.body != builtin.body
-            || self.sources.footer != builtin.footer
+            || (self.sources.footer != builtin.footer
+                && crate::digest::bytes(self.sources.footer.as_bytes()) != V7_FOOTER)
             || !self.sources.layouts.is_empty()
             || !self.sources.parts.is_empty()
     }
@@ -491,7 +496,7 @@ impl Theme {
     }
     // The appearance controls are data. Generate only known declarations in
     // the existing external stylesheet, never a style attribute or a URL.
-    fn appearance_css(&self) -> Result<String> {
+    pub(crate) fn appearance_css(&self) -> Result<String> {
         let mut css = String::new();
         for (key, selector, property) in [
             ("appearance.font", "body", "font-family"),
@@ -614,6 +619,19 @@ mod tests {
         assert!(serde_json::from_value::<Theme>(value).is_err());
         Ok(())
     }
+    #[test]
+    fn saved_builtin_footer_stays_non_executable_only_while_unmodified() {
+        let mut theme = Theme::builtin();
+        theme.sources.footer = theme.sources.footer.replace(
+            r#"{{ "نقشهٔ سایت" if page.language[:2]|lower == "fa" else "Sitemap" }}"#,
+            "Sitemap",
+        );
+        assert_ne!(theme.sources.footer, Sources::builtin().footer);
+        assert!(!theme.executable_capable());
+        theme.sources.footer.push_str("<script>alert(1)</script>");
+        assert!(theme.executable_capable());
+    }
+
     #[test]
     fn appearance_is_data_and_owns_the_rendered_stylesheet_identity() -> Result<()> {
         let mut theme = Theme::builtin();
