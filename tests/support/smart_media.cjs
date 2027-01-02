@@ -11,7 +11,7 @@ function artifact(url){
   assert.equal(url.origin,process.env.PUBLIC_URL)
   const hash=createHash('sha256').update(url.pathname).digest('hex')
   const base=path.join(process.env.FIXTURE_DIR,'kind-public','current',hash.slice(0,2),hash.slice(2,4),hash)
-  const ext=['html','css','js','jpeg','webp','avif','png','svg'].find(x=>fs.existsSync(base+'.'+x))
+  const ext=['html','css','js','jpeg','webp','avif','png','svg','woff2'].find(x=>fs.existsSync(base+'.'+x))
   assert.ok(ext,'No live bytes at '+url.pathname)
   return {ext,bytes:fs.readFileSync(base+'.'+ext)}
 }
@@ -28,7 +28,7 @@ async function render(browser,url,width){
       const u=new URL(route.request().url())
       if(u.origin!==url.origin||u.pathname==='/favicon.ico')return route.abort()
       const {ext,bytes}=artifact(u)
-      const type={html:'text/html; charset=utf-8',css:'text/css',js:'text/javascript',svg:'image/svg+xml'}[ext]||'image/'+ext
+      const type={html:'text/html; charset=utf-8',css:'text/css',js:'text/javascript',svg:'image/svg+xml',woff2:'font/woff2'}[ext]||'image/'+ext
       if(type.startsWith('image/'))received.push({ext,size:bytes.length})
       await route.fulfill({body:bytes,contentType:type})
     })

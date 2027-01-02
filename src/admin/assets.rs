@@ -157,6 +157,13 @@ pub async fn serve_asset(request: Request, next: Next) -> Result<Response> {
             if !binding.is_address_path(request.path())? {
                 return Ok(next.run(request).await);
             }
+            if asset == crate::themes::typography::NAME.as_str() {
+                return Ok(crate::themes::typography::FONT
+                    .into_response()
+                    .with_header("content-type", "font/woff2")
+                    .with_header("x-content-type-options", "nosniff")
+                    .with_header("cache-control", "public, max-age=31536000, immutable"));
+            }
             let file = Assets::load()?
                 .file(&asset)
                 .ok_or_else(|| laravel::abort(404))?;

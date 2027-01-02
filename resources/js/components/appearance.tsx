@@ -42,7 +42,7 @@ export function Appearance({settings,change,readonly,t}:Props){
   return <fieldset className="col-span-full min-w-0 space-y-3" disabled={readonly||!data}>
     <legend className="font-semibold">{t('appearance_title')}</legend>
     <p className="admin-muted text-sm">{t(data?'appearance_help':'appearance_json')}</p>
-    <datalist id={families}>{['system-ui','serif','sans-serif','monospace'].map(name=><option key={name} value={name}/>)}</datalist>
+    <datalist id={families}>{['Vazirmatn','system-ui','serif','sans-serif','monospace'].map(name=><option key={name} value={name}/>)}</datalist>
     <div className="grid gap-3 sm:grid-cols-2">
       {['font','heading_font',...Object.keys(colors)].map(field=>{
         const key='appearance.'+field,label=t('appearance_'+field)

@@ -92,7 +92,7 @@ function page(r, config, code, title, content, query) {
     r.headersOut['Content-Type'] = 'text/html; charset=utf-8';
     r.headersOut['X-Robots-Tag'] = 'noindex';
     r.headersOut['Referrer-Policy'] = 'no-referrer';
-    r.headersOut['Content-Security-Policy'] = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+    r.headersOut['Content-Security-Policy'] = "default-src 'none'; img-src 'self'; font-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
     // The selected generation supplies built-in markup without theme scripts.
     const shell = config.shell;
     const header = shell.before_query + ' value="' + html(query || '') + '"' + shell.after_query;

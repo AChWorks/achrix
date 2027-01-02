@@ -28,6 +28,7 @@ pub enum Artifact {
     Xml(Vec<u8>),
     Text(Vec<u8>),
     Css(Vec<u8>),
+    Woff2(Vec<u8>),
     Javascript(Vec<u8>),
     ThemeAsset {
         path: PathBuf,
@@ -52,6 +53,7 @@ impl Artifact {
             Self::Xml(_) => "xml",
             Self::Text(_) => "txt",
             Self::Css(_) => "css",
+            Self::Woff2(_) => "woff2",
             Self::Javascript(_) => "js",
             Self::ThemeAsset { kind, .. } => kind.suffix(),
             Self::Gone => "gone",
@@ -620,6 +622,7 @@ impl Tree {
                     | Artifact::Xml(v)
                     | Artifact::Text(v)
                     | Artifact::Css(v)
+                    | Artifact::Woff2(v)
                     | Artifact::Javascript(v) => {
                         write_bytes(&dest, v, work)?;
                         write_gzip(&dest, suffix, v.as_slice(), v.len() as u64, work)?;

@@ -131,6 +131,12 @@ try {
     await button("Add part").click();
     const part=page.locator('.cm-content[aria-label="parts/news/کارت.html"]');
     const partText='<main class="magazine">{{ body }}</main>';
+    const line='.cm-content[aria-label="parts/news/کارت.html"] .cm-line';
+    await part.fill("نمونه ۱۲۳");
+    await require("./typography.cjs")(page,line,true);
+    await part.fill("example 123");
+    await require("./typography.cjs")(page,line,false);
+    check(await part.evaluate(el=>getComputedStyle(el).fontFamily.includes("monospace")),"Latin code keeps its monospace stack");
     await part.fill(partText);
     const layoutPicker=page.getByRole("combobox",{name:"Layout or part",exact:true});
     await layoutPicker.selectOption("layouts/404.html");

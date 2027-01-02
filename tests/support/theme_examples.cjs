@@ -42,7 +42,7 @@ module.exports=[
       <a href="{{ item.url }}">{% if loop.first %}<img src="{{ assets['assets/0.svg'] }}" alt="">{% endif %}
       <div><small>{{ "روایت تازه" if loop.first else "سفرنامه" }}</small><h2>{{ item.title }}</h2><p>{{ item.description }}</p>
       {% if loop.first %}<strong>ادامهٔ سفر ←</strong>{% endif %}</div></a>{% endfor %}</div>`,
-    css:`body{color:#123f3c;background:#fbf6ea;font:21px/1.65 "FreeSerif",serif}
+    css:`body{color:#123f3c;background:#fbf6ea;font:21px/1.65 Vazirmatn,"FreeSerif",serif}
     header{border-bottom:1px solid #b9bfae}header a{font-weight:bold}
     main h1{font-size:clamp(40px,6vw,76px);line-height:1.2}.notes{display:grid;gap:30px;grid-template-columns:1fr 1fr;padding-block:25px}
     .notes a:first-child{grid-column:1/-1;display:flex;gap:5%;align-items:center;flex-direction:row-reverse}

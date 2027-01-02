@@ -91,6 +91,7 @@ async function preview(page,call,current,design,host,other){
   assert.equal(result.headers()['set-cookie'],undefined)
   assert.match(result.headers()['x-robots-tag'],/noindex/)
   await ready(page,design)
+  await require('./typography.cjs')(page,'header a',design.lang==='fa')
   const wrong=await open(other.preview_url+new URL(ticket.url).pathname)
   assert.ok([404,410].includes(wrong.status()))
 }
@@ -127,6 +128,7 @@ async function inspect(page,design,host){
     assert.equal(home.status(),200)
     assert.equal(new URL(page.url()).origin,host.public_url)
     await ready(page,design)
+    await require('./typography.cjs')(page,'header a',design.lang==='fa')
     assert.equal(await page.locator('main h1').textContent(),design.title)
     assert.deepEqual(await page.locator('main h2').allTextContents(),design.stories.map(row=>row[0]))
     assert.equal(await page.locator('main img').count(),design.art.length)
@@ -180,6 +182,7 @@ module.exports=async({browser,client,site_id})=>{
       const call=(name,input={})=>invoke(name,{site_id:ids[i],input})
       const source=await prepare(call,design)
       const before=await digest(host)
+      await require('./typography.cjs')(page,'header a',design.lang==='fa')
       const draft={source,theme_id:uuid(),revision_id:uuid(),expected_head:null}
       assert.equal((await call('theme_save',draft)).status,'saved')
       await preview(page,call,draft.revision_id,design,host,hosts[(i+1)%hosts.length])

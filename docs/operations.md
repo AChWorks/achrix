@@ -561,6 +561,8 @@ In Themes, edit a saved draft or create a copy. A layout in `sources.layouts` re
 
 Set fonts for body and headings and colors for text, links and background in Theme settings. The controls write `appearance.font`, `appearance.heading_font`, `appearance.text`, `appearance.link` and `appearance.background`. Supply a family name (local or defined in your stylesheet) and hex colors. Clear a value to use the stylesheet default. Custom CSS and bundled fonts use the existing files.
 
+AChrix bundles Vazirmatn NL for Persian text in administration, Control, previews and the default public Theme. It loads from the same origin without a CDN or a device font. Latin text and ASCII digits keep their existing fonts. Explicit Theme fonts still take precedence. Select `Vazirmatn` in Theme settings to use the bundled face in an existing custom design. Updating the application leaves saved revisions and static pages intact. Refresh the managed Nginx profile for search and review and publish the site again to include the font in public output.
+
 Use named queries in that same settings JSON. For example
 
 ```json

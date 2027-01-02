@@ -172,6 +172,18 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     assert_eq!(appearance["active_revision"], json!(rev));
     let css_route = format!("/_achrix/theme/{}/site.css", source.asset_identity()?);
     let css_root = tree.active()?.unwrap();
+    use sha2::{Digest, Sha256};
+    let font = include_bytes!("../../resources/fonts/vazirmatn/Vazirmatn-NL.woff2");
+    let digest = Sha256::digest(font)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let filename = format!("vazirmatn-{digest}.woff2");
+    let font_route = css_route.replace("site.css", &filename);
+    assert_eq!(
+        std::fs::read(tree.artifact_path(css_root, &font_route, "woff2")?)?.as_slice(),
+        font
+    );
     let html = std::fs::read_to_string(tree.artifact_path(css_root, "/", "html")?)?;
     assert!(
         html.contains("Content-Security-Policy") && html.contains(declared),
@@ -182,6 +194,9 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         source.sources.css
     );
     if let Some(http) = publication_http::PublicHttp::start(&root) {
+        let r = http.request(&font_route, &[]);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("content-type"), Some("font/woff2"));
         let r = http.request(&css_route, &[]);
         assert_eq!(r.status, 200);
         assert!(r.header("content-type").unwrap().starts_with("text/css"));
@@ -319,6 +334,19 @@ pub(super) async fn run(app: &Application) -> Result<()> {
             .unwrap()
             .contains("no-store")
     );
+    let preview_font = app.get(format!("{url}{filename}")).await;
+    assert_eq!(
+        preview_font.status().as_u16(),
+        200,
+        "preview font unavailable"
+    );
+    assert!(
+        preview_font
+            .header("cache-control")
+            .unwrap()
+            .contains("no-store")
+    );
+    assert_eq!(preview_font.header("content-type").unwrap(), "font/woff2");
     let preview_css = app.get(format!("{url}site.css")).await;
     preview_css.assert_ok();
     assert!(preview_css.text().contains("a{color:#234987}"));

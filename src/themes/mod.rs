@@ -9,3 +9,4 @@ pub mod store;
 pub(crate) mod profile;
 
 pub(crate) mod preview;
+pub(crate) mod typography;
