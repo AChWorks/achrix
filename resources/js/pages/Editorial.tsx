@@ -589,6 +589,10 @@ function ContentList({p,t}:RequestProps){
   },[search,status])
   useEffect(()=>router.on('start',()=>window.clearTimeout(timer.current)),[])
   useEffect(()=>()=>window.clearTimeout(timer.current),[])
+  function queueSearch(form:HTMLFormElement){
+    window.clearTimeout(timer.current)
+    timer.current=window.setTimeout(()=>applyFilters(form,true),350)
+  }
   function applyFilters(form:HTMLFormElement,typing=false){
     window.clearTimeout(timer.current)
     const values=new FormData(form)
@@ -603,12 +607,11 @@ function ContentList({p,t}:RequestProps){
       {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,...filters,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
     {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale} filters={filters} scheduleVersion={scheduleVersion}/></Suspense>}
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>
-      <input ref={searchInput} type="search" dir={search?'auto':undefined} onChange={event=>{
-        window.clearTimeout(timer.current)
-        if((event.nativeEvent as InputEvent).isComposing)return
-        const form=event.currentTarget.form!
-        timer.current=window.setTimeout(()=>applyFilters(form,true),350)
-      }} className={input} name="search" defaultValue={search} aria-label={t('filter_page')} placeholder={t('filter_page')}/>
+      <input ref={searchInput} type="search" dir={search?'auto':undefined} onCompositionStart={()=>window.clearTimeout(timer.current)}
+        onCompositionEnd={event=>queueSearch(event.currentTarget.form!)}
+        onChange={event=>{
+          if(!(event.nativeEvent as InputEvent).isComposing)queueSearch(event.currentTarget.form!)
+        }} className={input} name="search" defaultValue={search} aria-label={t('filter_page')} placeholder={t('filter_page')}/>
       <select ref={statusInput} className={input} name="status" defaultValue={status} aria-label={t('status')} onChange={event=>applyFilters(event.currentTarget.form!)}>
         <option value="">{t('all_statuses')}</option>
         <option value="published">{t('published')}</option>

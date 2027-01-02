@@ -2,36 +2,35 @@
 import {useEffect,useState} from 'react'
 import {Link} from '@inertiajs/react'
 import {action,address,request, failureMessage,type Workspace} from '../workspace'
-import type {List} from './post-schedule'
+import type {Schedule} from './post-schedule'
 import type {Translate} from '../language'
 import {secondary,panel} from './admin'
 
-function dateKey(instant:Date,timeZone:string){
-  const parts=new Intl.DateTimeFormat('en-CA',{timeZone,day:'2-digit',month:'2-digit',year:'numeric'}).formatToParts(instant)
-  return ['year','month','day'].map(key=>parts.find(p=>p.type===key)?.value).join('-')
-}
+type Entry=Pick<Schedule,'schedule_id'|'content_id'|'revision_id'|'title'|'state'|'publish_at'>&{calendar_time:string}
+type CalendarPage={month:string;time_zone:string;items:Entry[];next:string|null}
 
 export default function ScheduleCalendar({ctx,t,locale,scheduleVersion,filters}:{ctx:Workspace;t:Translate;locale:string;scheduleVersion:number;filters:Record<string,string>}){
-  const [month,setMonth]=useState(''),[data,setData]=useState<List|null>(null),[error,setError]=useState('')
+  const [selected,setMonth]=useState(''),[data,setData]=useState<CalendarPage|null>(null)
+  const [error,setError]=useState('')
+  const month=selected||data?.month||''
   const [version,reload]=useState(0)
   useEffect(()=>{
     let valid=true
     setError('');setData(null)
     async function load(){
-      const endpoint=action(ctx,'schedule/schedule_list')
-      const list=await request<List>(endpoint,ctx,{month:month||undefined},()=>valid)
+      const endpoint=action(ctx,'schedule/calendar')
+      const list=await request<CalendarPage>(endpoint,ctx,{month:selected||undefined},()=>valid)
       if(!valid)return
-      if(!month){setMonth(dateKey(new Date(),list.time_zone).slice(0,7));return}
       while(list.next&&valid){
-        const next=await request<List>(endpoint,ctx,{month,after:list.next},()=>valid)
-        if(next.time_zone!==list.time_zone||list.next===next.next)throw Error('calendar_changed')
+        const next=await request<CalendarPage>(endpoint,ctx,{month:list.month,after:list.next},()=>valid)
+        if(next.month!==list.month||next.time_zone!==list.time_zone||list.next===next.next)throw Error('calendar_changed')
         list.items.push(...next.items);list.next=next.next
       }
       if(valid)setData(list)
     }
     void load().catch(e=>{if(valid)setError(failureMessage(e,'schedule_failed'))})
     return ()=>{valid=false}
-  },[month,ctx.site,ctx.actor_key,version,scheduleVersion])
+  },[selected,ctx.site,ctx.actor_key,version,scheduleVersion])
   const first=new Date(month+'-01T00:00:00Z')
   const move=(n:number)=>{
     first.setUTCMonth(first.getUTCMonth()+n)
@@ -39,9 +38,12 @@ export default function ScheduleCalendar({ctx,t,locale,scheduleVersion,filters}:
   }
   const days=month?new Date(Date.UTC(first.getUTCFullYear(),first.getUTCMonth()+1,0)).getUTCDate():0
   const fa=locale.startsWith('fa'),start=fa?6:0
-  const byDate=new Map<string,List['items']>()
+  // The server already projected each wall time into the site's zone.
+  // Use UTC solely to localize the clock without converting it a second time.
+  const clock=new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit',timeZone:'UTC'})
+  const byDate=new Map<string,Entry[]>()
   if(data)for(const item of data.items){
-    const key=dateKey(new Date(item.publish_at),data.time_zone)
+    const key=item.calendar_time.slice(0,10)
     if(!byDate.has(key))byDate.set(key,[])
     byDate.get(key)!.push(item)
   }
@@ -62,7 +64,7 @@ export default function ScheduleCalendar({ctx,t,locale,scheduleVersion,filters}:
           return <div key={date} className={'min-w-0 rounded border border-slate-200 p-2 text-sm sm:min-h-20 '+(rows.length?'':'hidden sm:block')}>
             <time dateTime={date}>{(i+1).toLocaleString(locale)}</time>
             {rows.map(row=><Link key={row.schedule_id} href={address(ctx,{view:'posts',...filters,content:row.content_id,revision:row.revision_id})} className="admin-text-link block break-words">
-              <time dateTime={row.publish_at}>{new Date(row.publish_at).toLocaleTimeString(locale,{hour:'2-digit',minute:'2-digit',timeZone:data.time_zone})}</time> <bdi>{row.title}</bdi>
+              <time dateTime={row.publish_at}>{clock.format(new Date(row.calendar_time+'Z'))}</time> <bdi>{row.title}</bdi>
               {row.state!=='scheduled'&&<span> · {t('schedule_'+row.state)}</span>}
             </Link>)}
           </div>

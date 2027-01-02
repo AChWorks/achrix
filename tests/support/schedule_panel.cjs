@@ -94,7 +94,18 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   await button('Calendar').click()
   await list()
   assert.equal(new URL(await row.getByRole('link',{name:title,exact:true}).getAttribute('href')).searchParams.get('status'),'draft')
+  const calendarRow=async()=>{
+    const result=await admin('schedule/calendar',{month:firstTime.slice(0,7)})
+    return result.items.find(item=>item.schedule_id===first.schedule_id)
+  }
+  assert.equal((await calendarRow()).calendar_time,firstTime)
   await changeZone('UTC')
+  const projected=await calendarRow()
+  assert.equal(projected.calendar_time,firstTime.slice(0,11)+utc)
+  assert.equal(projected.publish_at,first.publish_at)
+  const original=(await api('list',{schedule_id:first.schedule_id})).items[0]
+  assert.equal(original.local_time,firstTime)
+  assert.ok(!Object.hasOwn(original,'calendar_time'))
   await row.getByText(new RegExp(utc+' · UTC')).waitFor()
   await row.getByText(/Originally scheduled for/).waitFor()
   await changeZone(zone)
