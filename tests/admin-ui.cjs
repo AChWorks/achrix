@@ -46,6 +46,13 @@ async function run(browser){
     if(Object.values(manifest).some(asset=>'/'+asset.file===url.pathname))
       return route.fulfill({path:'public/build'+url.pathname})
     if(action==='workspace-session')return route.fulfill({json:{csrf:'test'}})
+    if(action==='schedule/calendar'){
+      const {month,after}=JSON.parse(req.postDataJSON().draft_json)
+      const item={schedule_id:'s1',content_id:'post',revision_id:'head',state:'scheduled',title:'تقویم تست',
+        calendar_time:'2027-02-01T00:15',publish_at:'2027-01-31T20:45:00Z'}
+      return route.fulfill({json:{time_zone:'localtime',month:month||'2027-02',
+        items:after?[item]:[],next:after?null:'cursor'}})
+    }
     if(action==='media-ready-list'&&stallLibrary)return
     if(action==='media-ready-list'&&populated){
       const more=url.searchParams.has('after')
@@ -341,6 +348,23 @@ async function run(browser){
         await page.locator('dialog [role=status]').filter({hasText:/first publication|اولین انتشار/}).waitFor()
         await page.keyboard.press('Escape')
         assert.equal(applied,undefined)
+        const calendar=page.getByRole('button',{name:locale==='fa'?'تقویم':'Calendar',exact:true})
+        await calendar.click()
+        const when=page.locator('time[datetime="2027-01-31T20:45:00Z"]')
+        await when.waitFor()
+        assert.equal(await page.locator('input[type=month]').inputValue(),'2027-02')
+        assert.equal(await when.evaluate(e=>e.closest('div').querySelector('time').dateTime),'2027-02-01')
+        await calendar.click()
+        // Chromium can commit an IME composition without another input event.
+        const search=page.locator('.admin-filter input')
+        const ime=await page.context().newCDPSession(page)
+        await search.focus()
+        const text='تصویر'
+        await ime.send('Input.imeSetComposition',{text,selectionStart:text.length,selectionEnd:text.length})
+        await ime.send('Input.insertText',{text})
+        await ime.detach()
+        await page.waitForURL(url=>url.searchParams.get('search')===text)
+        await page.locator('.admin-empty').waitFor()
         await page.locator('.admin-filter input').fill('absent')
         await page.locator('.admin-filter input').press('Enter')
         await page.locator('.admin-empty').waitFor()

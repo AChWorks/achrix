@@ -36,6 +36,9 @@ pub(crate) struct Schedule {
     // saved receipt, response or schema.
     #[serde(skip)]
     delegated_authority: Option<String>,
+    // Panel calendar only. Never change the original local_time or a saved receipt.
+    #[serde(skip)]
+    calendar_time: Option<String>,
     public_url: Option<String>,
 }
 #[derive(JsonSchema, Serialize)]
@@ -128,6 +131,7 @@ macro_rules! entrypoints {
         })+
         pub(crate) async fn panel(actor:&Principal,site:Uuid,name:&str,input:Value)->Result<Value>{
             match name{
+                "calendar"=>calendar(actor,site,input).await,
                 $(stringify!($op)=>{
                     let body:$input=serde_json::from_value(input).map_err(|_|invalid("invalid_schedule"))?;
                     Ok(serde_json::to_value(body.handle(actor,site).await?)?)
@@ -277,6 +281,7 @@ async fn rows(
     let (month, zone) = period.unzip();
     db::query!(conn,r#"SELECT id::text AS schedule_id,content_id::text AS content_id,revision_id::text AS revision_id,
        ''::text AS title,local_time,time_zone,to_char(scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS publish_at,
+       to_char(scheduled_at AT TIME ZONE {zone}::text,'YYYY-MM-DD"T"HH24:MI') AS calendar_time,
        state,error,public_url,NULL::text AS revision_warning,
        CASE WHEN state='scheduled' AND authority->>'connection' IS NOT NULL THEN authority::text END AS delegated_authority,
        CASE WHEN state='scheduled' AND authority->>'connection' IS NOT NULL THEN
@@ -417,13 +422,52 @@ pub(crate) async fn review_queue(
     Ok((count == expected_count.unwrap_or(1)).then_some(review))
 }
 
+// PostgreSQL owns both month membership and wall time. Browser tzdata may
+// differ or omit an alias that the operator can select on this installation.
+async fn calendar(actor: &Principal, site: Uuid, input: Value) -> Result<Value> {
+    let list: List = serde_json::from_value(input).map_err(|_| invalid("invalid_schedule"))?;
+    let (page, month) = list.read(actor, site, true).await?;
+    let items = page
+        .items
+        .into_iter()
+        .map(|row| {
+            json!({
+                "schedule_id":row.schedule_id, "content_id":row.content_id,
+                "revision_id":row.revision_id, "title":row.title, "state":row.state,
+                "publish_at":row.publish_at, "calendar_time":row.calendar_time,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"month":month,"time_zone":page.time_zone,"items":items,"next":page.next}))
+}
+
 impl List {
     async fn handle(self, actor: &Principal, site: Uuid) -> Result<Page> {
+        Ok(self.read(actor, site, false).await?.0)
+    }
+
+    async fn read(
+        mut self,
+        actor: &Principal,
+        site: Uuid,
+        calendar: bool,
+    ) -> Result<(Page, Option<String>)> {
         authorize(actor, site).await?;
         accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
         let conn = db::connection("control")?;
         let key = site.to_string();
         let time_zone = publication_zone(&conn, &key).await?;
+        if calendar && self.month.is_none() {
+            self.month = Some(
+                db::query!(
+                    conn,
+                    "SELECT to_char(statement_timestamp() AT TIME ZONE {time_zone}::text,'YYYY-MM')"
+                )
+                .scalar::<String>()
+                .await?
+                .ok_or_else(|| invalid("invalid_schedule_time"))?,
+            );
+        }
         if let Some(month) = &self.month
             && !(month.len() == 7
                 && month.as_bytes()[..4].iter().all(u8::is_ascii_digit)
@@ -453,11 +497,14 @@ impl List {
         };
         inspect_connections(site, &mut items).await?;
         inspect_revisions(actor, site, &mut items, true).await?;
-        Ok(Page {
-            time_zone,
-            items,
-            next,
-        })
+        Ok((
+            Page {
+                time_zone,
+                items,
+                next,
+            },
+            self.month,
+        ))
     }
 }
 
