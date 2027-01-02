@@ -25,7 +25,7 @@ use crate::{
     },
     themes::{
         model::{self as theme_model, Theme},
-        profile as theme_profile, store as themes,
+        profile as theme_profile, store as themes, typography,
     },
 };
 use laravel::{Error, Result, db, task};
@@ -1039,6 +1039,7 @@ pub(crate) fn verify_required_routes(
     );
     let theme = theme_model::Theme::builtin();
     let assets = render::asset_base(binding, &theme)?;
+    paths.push(assets.join(typography::NAME.as_str())?.path().to_owned());
     let css = theme.stylesheet()?;
     for (name, source) in [
         ("site.css", css.as_ref()),
@@ -1209,6 +1210,16 @@ impl Plan<'_> {
                 self.add(path, owner.clone(), artifact)?;
             }
         }
+        let font = asset_base
+            .join(typography::NAME.as_str())?
+            .path()
+            .to_owned();
+        paths.insert(font.clone());
+        self.add(
+            font,
+            owner.clone(),
+            Artifact::Woff2(typography::FONT.to_vec()),
+        )?;
         for (path, asset) in &theme.assets {
             let path = url::Url::parse(&theme_model::asset_url(&asset_base, path)?)?
                 .path()
@@ -1306,6 +1317,7 @@ impl Plan<'_> {
                     | Artifact::Xml(v)
                     | Artifact::Text(v)
                     | Artifact::Css(v)
+                    | Artifact::Woff2(v)
                     | Artifact::Javascript(v) => std::fs::read(file).is_ok_and(|b| b == *v),
                     Artifact::Image { format: "svg", .. } => {
                         file.is_file() && policy.as_deref() == Some(crate::media::SVG_POLICY)

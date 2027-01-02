@@ -331,6 +331,9 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
             return Ok(image_response(image.0, image.1));
         }
     }
+    if tail == super::typography::NAME.as_str() {
+        return Ok(bytes(super::typography::FONT, "font/woff2"));
+    }
     if let Some(slot) = tail.strip_prefix("identity/") {
         let image = conn
             .read(async |conn| {

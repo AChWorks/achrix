@@ -3,6 +3,7 @@
 //! The application owns the semantic projection, canonical metadata and
 //! resource policy. HTML templates only receive typed public values.
 use super::settings::{Menu, MenuLink, NavLink, Placement, Settings, resolve_menus};
+use crate::themes::typography;
 use crate::{
     editorial::{
         document::{
@@ -28,8 +29,8 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v10";
-const REFERENCE_OUTPUT: &str = "1bbe2f7d2cdfa22e0d1b014684818cc572a7411e8a35ad5107dceac1ad937d18";
+const OUTPUT_VERSION: &str = "achrix.public-output.v11";
+const REFERENCE_OUTPUT: &str = "09678f4ca6df27f4178952727295e415c2698bac7ac7d611ea1b3f48dbae6974";
 
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {
@@ -37,6 +38,7 @@ pub(crate) fn identity() -> String {
         for part in [
             OUTPUT_VERSION,
             REFERENCE_OUTPUT,
+            typography::NAME.as_str(),
             include_str!("../../resources/themes/default/head.html"),
             include_str!("../../resources/themes/default/header.html"),
             include_str!("../../resources/themes/default/body.html"),
@@ -429,7 +431,8 @@ impl Presentation {
             .split_once(r#"<input type="search""#)
             .ok_or_else(|| Error::msg("Missing built-in search input"))?;
         let mut head = format!(
-            "<style>{}{}</style>",
+            "<style>{}{}{}</style>",
+            typography::site_css(&self.asset_base)?,
             DEFAULT.theme.sources.css,
             self.theme.theme.appearance_css()?
         );
@@ -924,6 +927,13 @@ fn render(
     if let Some(icon) = &presentation.favicon {
         head.push_str(&format!(r#"<link rel="icon" href="{}">"#, escape(icon)));
     }
+    let face = if presentation.inline_css {
+        typography::management_css()
+    } else {
+        typography::site_css(&presentation.asset_base)?
+    };
+    // Low specificity leaves explicit Theme typography in control.
+    head.push_str(&format!("<style>{face}:where(html){{font-family:Vazirmatn,serif}}:where(code,kbd,samp,pre){{font-family:Vazirmatn,monospace}}:where(button,input,select,textarea){{font-family:inherit}}</style>"));
     if let Some(css) = &presentation.css_url {
         head.push_str(&format!(
             "<link rel=\"stylesheet\" href=\"{}\">",

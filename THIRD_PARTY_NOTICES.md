@@ -17,3 +17,12 @@ python3 scripts/collect-third-party-notices.py
 ```
 
 Specify `--target <Rust target triple>` when preparing a non-host artifact. The collector writes `inventory.json` and `NOTICES.txt` under the corresponding `target/third-party-notices-<target>` directory. The conservative native normal dependency graph includes build-time proc macros; it is not a proof of exact binary linkage. The Vite inventory describes emitted JS modules, not all possible assets or licenses; the collector includes the installed CSS/generator packages as explicit additional evidence. Preserve relevant original texts, verify final artifact/target, bundled native assets, source and distribution obligations under the [licensing contract](docs/legal/licensing.md), and include the applicable notices and corresponding-source information with the delivered artifact. No released CMS artifact or blanket distribution clearance is established by development collection.
+
+## Vazirmatn NL 33.003
+
+Copyright 2015 The Vazirmatn Project Authors (https://github.com/rastikerdar/vazirmatn)
+
+The [bundled variable WOFF2](resources/fonts/vazirmatn/Vazirmatn-NL.woff2) is the unmodified
+[Non-Latin build from v33.003](https://github.com/rastikerdar/vazirmatn/blob/83629f877e8f084cc07b47030b5d3a0ff06c76ec/misc/Non-Latin/fonts/webfonts/Vazirmatn-NL%5Bwght%5D.woff2),
+SHA-256 `cdef5578ea583313cbea060a14aa107955a99717a861971b860cb564dfe1bbf5`.
+The [SIL Open Font License 1.1](resources/fonts/vazirmatn/OFL.txt) is included in the release notices.

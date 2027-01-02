@@ -20,11 +20,12 @@
   --admin-radius: 12px;
   color: var(--admin-ink);
   background: var(--admin-canvas);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, Arial, sans-serif;
+  font-family: Vazirmatn, -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, Arial, sans-serif;
   color-scheme: light;
 }
+:where(code, kbd, samp, pre), .font-mono { font-family: Vazirmatn, var(--font-mono); }
 body { margin: 0; min-width: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
-:root[dir=rtl] { font-family: Tahoma, "Segoe UI", Arial, sans-serif; }
+:root[dir=rtl] { font-family: Vazirmatn, Tahoma, "Segoe UI", Arial, sans-serif; }
 button, summary { cursor: pointer; }
 button, input, textarea, select, fieldset { min-width: 0; max-width: 100%; }
 button svg, .admin-button svg { flex: none; }

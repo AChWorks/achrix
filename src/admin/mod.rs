@@ -341,6 +341,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             "reassociation_result" => session.get::<serde_json::Value>("admin.reassociation_result"),
         },
     )
+    .with_view_data("font_css", crate::themes::typography::management_css())
     .with_view_data("import_map",assets.import_map(&resolved.binding)?)
     .with_view_data(
         "script",

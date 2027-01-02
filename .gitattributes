@@ -1,2 +1,3 @@
 # Preserve byte-exact upstream legal notices, including original line endings.
 docs/legal/upstream-notices/*.txt -text -whitespace
+resources/fonts/vazirmatn/OFL.txt -text -whitespace

@@ -454,7 +454,7 @@ pub(super) async fn get(
             })
             .await?;
             Ok(laravel::axum::response::Html(html).with_header("cache-control","private, no-store").with_header("x-robots-tag","noindex, nofollow, noarchive")
-                .with_header("referrer-policy","no-referrer").with_header("content-security-policy","default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'").with_header("x-content-type-options","nosniff"))
+                .with_header("referrer-policy","no-referrer").with_header("content-security-policy","default-src 'none'; img-src 'self'; font-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'").with_header("x-content-type-options","nosniff"))
         }
         _ => Err(laravel::abort(404)),
     }

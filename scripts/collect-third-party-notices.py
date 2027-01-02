@@ -107,6 +107,10 @@ for ident in sorted(seen - {root_id}, key=lambda i: (packages[i]["name"], packag
     record("cargo", p["name"], p["version"], p["license"], directory,
            notices(directory, p.get("license_file")), "resolved target normal dependency (conservative, includes proc macros)")
 
+font = ROOT / "resources/fonts/vazirmatn"
+record("font", "Vazirmatn NL", "33.003", "OFL-1.1", font, [font / "OFL.txt"],
+       "original variable WOFF2 embedded in the native renderer")
+
 vite_inventory = ROOT / "public/build/.vite/licenses.json"
 if not vite_inventory.is_file():
     raise SystemExit("Build the actual frontend first: npm run build")
