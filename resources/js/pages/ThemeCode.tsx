@@ -13,7 +13,7 @@ export function language(file:string){
 }
 export const appearance=EditorView.theme({
   '&':{fontSize:'14px',minHeight:'16rem',border:'1px solid var(--admin-field-line)',borderRadius:'0.5rem',overflow:'hidden'},
-  '.cm-scroller':{overflow:'auto',maxHeight:'65vh',fontFamily:'ui-monospace, monospace'},
+  '.cm-scroller':{overflow:'auto',maxHeight:'65vh',fontFamily:'Vazirmatn, ui-monospace, monospace'},
   '.cm-content':{minHeight:'16rem',padding:'0.5rem 0'},
   '&.cm-focused':{outline:'2px solid var(--admin-focus)',outlineOffset:'1px'}
 })

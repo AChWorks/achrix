@@ -174,7 +174,11 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     let css_root = tree.active()?.unwrap();
     use sha2::{Digest, Sha256};
     let font = include_bytes!("../../resources/fonts/vazirmatn/Vazirmatn-NL.woff2");
-    let filename = format!("vazirmatn-{:x}.woff2", Sha256::digest(font));
+    let digest = Sha256::digest(font)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let filename = format!("vazirmatn-{digest}.woff2");
     let font_route = css_route.replace("site.css", &filename);
     assert_eq!(
         std::fs::read(tree.artifact_path(css_root, &font_route, "woff2")?)?.as_slice(),
